@@ -292,6 +292,7 @@ struct MacThreadView: View {
                         focused: $composerFocused,
                         focusRequest: focusRequest,
                         placeholder: "Message \(Theme.displayName(agent))",
+                        predictiveText: store.state.predictiveText,
                         pasteboard: store.platform.pasteboard,
                         onSubmit: { Task { await store.sendDraft(agent) } },
                         onComplete: {

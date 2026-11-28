@@ -28,6 +28,7 @@ final class AppStore {
     init(platform: Platform) {
         self.platform = platform
         send(.speechPreferences(platform.speech.loadPreferences()))
+        send(.predictiveText(platform.device.loadPredictiveText()))
         events.onEvent = { [weak self] e in self?.handle(event: e) }
         events.onStatus = { [weak self] s in self?.handle(status: s) }
         if let credentials = platform.keychain.load() { connect(credentials) }
@@ -73,6 +74,11 @@ final class AppStore {
     func setSpeechPreferences(_ preferences: SpeechPreferences) {
         send(.speechPreferences(preferences))
         platform.speech.savePreferences(preferences)
+    }
+
+    func setPredictiveText(_ enabled: Bool) {
+        send(.predictiveText(enabled))
+        platform.device.savePredictiveText(enabled)
     }
 
     func previewVoice() {

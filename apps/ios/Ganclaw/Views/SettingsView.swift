@@ -15,6 +15,15 @@ struct SettingsView: View {
                     .foregroundStyle(Theme.ink)
                 }
             } header: { Text("Audio") }
+            Section {
+                Toggle("Predictive text", isOn: Binding(
+                    get: { store.state.predictiveText },
+                    set: { store.setPredictiveText($0) }
+                ))
+                .control("settings.predictiveText", action: { store.setPredictiveText(!store.state.predictiveText) })
+            } header: { Text("Typing") } footer: {
+                Text("Turn off to hide inline predictions, QuickType suggestions, and autocorrect while composing messages.")
+            }
             NotificationsSection()
             Section {
                 if let name = store.state.deviceName { LabeledContent("Device", value: name) }

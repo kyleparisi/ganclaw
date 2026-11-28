@@ -8,6 +8,18 @@ import AppKit
 import IOKit.pwr_mgt
 #endif
 
+extension DeviceClient {
+    private static let predictiveTextKey = "composer.predictiveText"
+
+    static func loadPredictiveTextPreference() -> Bool {
+        UserDefaults.standard.object(forKey: predictiveTextKey) as? Bool ?? true
+    }
+
+    static func savePredictiveTextPreference(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: predictiveTextKey)
+    }
+}
+
 #if canImport(UIKit)
 extension PasteboardClient {
     static var live: PasteboardClient {
@@ -33,7 +45,9 @@ extension DeviceClient {
             setIdleTimerDisabled: { UIApplication.shared.isIdleTimerDisabled = $0 },
             cameraAvailable: {
                 check.missing(.camera) == nil && UIImagePickerController.isSourceTypeAvailable(.camera)
-            }
+            },
+            loadPredictiveText: loadPredictiveTextPreference,
+            savePredictiveText: savePredictiveTextPreference
         )
     }
 }
@@ -46,7 +60,9 @@ extension DeviceClient {
             name: { Host.current().localizedName ?? "Mac" },
             setIdleTimerDisabled: { awake.set($0) },
             // The Mac app attaches files from disk; it has no camera picker.
-            cameraAvailable: { false }
+            cameraAvailable: { false },
+            loadPredictiveText: loadPredictiveTextPreference,
+            savePredictiveText: savePredictiveTextPreference
         )
     }
 }
