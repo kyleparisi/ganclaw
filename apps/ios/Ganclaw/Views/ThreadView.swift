@@ -267,6 +267,7 @@ struct ThreadView: View {
                         text: Binding(get: { store.state.thread(agent).draft }, set: { store.send(.draft(agent, $0)) }),
                         focused: $composerFocused,
                         placeholder: "Message \(Theme.displayName(agent))",
+                        predictiveText: store.state.predictiveText,
                         pasteboard: store.platform.pasteboard,
                         onImage: { image in
                             composerFocused = false

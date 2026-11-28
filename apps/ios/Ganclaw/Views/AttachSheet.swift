@@ -124,6 +124,7 @@ struct AttachSheet: View {
             TextField("Add a note for \(agentName) (optional)", text: Binding(get: { store.state.attach.note }, set: { store.send(.attachNote($0)) }), axis: .vertical)
                 .font(.system(size: 14))
                 .lineLimit(1...4)
+                .autocorrectionDisabled(!store.state.predictiveText)
                 .padding(.horizontal, 12).padding(.vertical, 12)
                 .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
                 .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.line))

@@ -113,4 +113,15 @@ final class ComposerPasteTests: XCTestCase {
         XCTAssertEqual(client.fileURLs(), files)
     }
 
+    func testPredictiveTextSettingUpdatesInlinePredictionAndCompletion() {
+        let view = ComposerNSTextView()
+        view.applyPredictiveText(false)
+        XCTAssertEqual(view.inlinePredictionType, .no)
+        XCTAssertFalse(view.isAutomaticTextCompletionEnabled)
+
+        view.applyPredictiveText(true)
+        XCTAssertEqual(view.inlinePredictionType, .default)
+        XCTAssertTrue(view.isAutomaticTextCompletionEnabled)
+    }
+
 }

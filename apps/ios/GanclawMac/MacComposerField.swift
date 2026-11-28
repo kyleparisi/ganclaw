@@ -12,6 +12,7 @@ struct MacComposerField: NSViewRepresentable {
     @Binding var focused: Bool
     var focusRequest: Int
     var placeholder: String
+    var predictiveText = true
     var pasteboard: PasteboardClient
     var onSubmit: () -> Void
     var onComplete: () -> Bool
@@ -24,7 +25,10 @@ struct MacComposerField: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = Self.makeScrollView()
-        (scroll.documentView as? ComposerNSTextView)?.delegate = context.coordinator
+        if let view = scroll.documentView as? ComposerNSTextView {
+            view.delegate = context.coordinator
+            view.applyPredictiveText(predictiveText)
+        }
         return scroll
     }
 
@@ -71,6 +75,7 @@ struct MacComposerField: NSViewRepresentable {
         view.onFiles = onFiles
         view.onPasteError = onPasteError
         view.setAccessibilityHelp(placeholder)
+        view.applyPredictiveText(predictiveText)
         // Don't replace text mid-composition (input methods): it would
         // commit or drop the marked text and move the caret.
         if !view.hasMarkedText(), view.string != text {
@@ -159,6 +164,11 @@ final class ComposerNSTextView: NSTextView {
     func registerTextDragTypes() {
         unregisterDraggedTypes()
         registerForDraggedTypes([.string])
+    }
+
+    func applyPredictiveText(_ enabled: Bool) {
+        inlinePredictionType = enabled ? .default : .no
+        isAutomaticTextCompletionEnabled = enabled
     }
 
     override func becomeFirstResponder() -> Bool {

@@ -9,6 +9,8 @@ struct MacSettingsView: View {
         TabView {
             MacConnectionSettings()
                 .tabItem { Label("Connection", systemImage: "network") }
+            MacTypingSettings()
+                .tabItem { Label("Typing", systemImage: "keyboard") }
             MacVoiceSettings()
                 .tabItem { Label("Voice", systemImage: "waveform") }
         }
@@ -51,6 +53,26 @@ private struct MacConnectionSettings: View {
         } message: {
             Text("You'll need a new pairing code to reconnect.")
         }
+    }
+}
+
+private struct MacTypingSettings: View {
+    @Environment(AppStore.self) private var store
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Predictive text", isOn: Binding(
+                    get: { store.state.predictiveText },
+                    set: { store.setPredictiveText($0) }
+                ))
+            } footer: {
+                Text("Turn off to disable inline predictive text and automatic text completions in the message box.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .scrollDisabled(true)
     }
 }
 

@@ -139,6 +139,7 @@ struct AppState: Codable, Equatable {
     var attach = AttachState()
     var drive = DriveState()
     var speechPreferences = SpeechPreferences()
+    var predictiveText = true
 
     var toast: String?
     /// Identifies the copy block whose button shows "Copied".
@@ -220,6 +221,7 @@ struct AppState: Codable, Equatable {
 
     enum Action: Equatable {
         case speechPreferences(SpeechPreferences)
+        case predictiveText(Bool)
         case pairFields(server: String, code: String)
         case pairStarted
         case pairFailed(String)
@@ -278,6 +280,7 @@ struct AppState: Codable, Equatable {
     mutating func apply(_ action: Action) {
         switch action {
         case .speechPreferences(let preferences): speechPreferences = preferences
+        case .predictiveText(let enabled): predictiveText = enabled
         case let .pairFields(server, code):
             pairing.server = server
             pairing.code = code
@@ -294,7 +297,11 @@ struct AppState: Codable, Equatable {
             pairing = PairingState()
             connection = .connecting
         case .unpaired(let reason):
+            let savedSpeech = speechPreferences
+            let savedPredictiveText = predictiveText
             self = AppState()
+            speechPreferences = savedSpeech
+            predictiveText = savedPredictiveText
             pairing.error = reason
         case .connection(let s):
             if connection != .unpaired {

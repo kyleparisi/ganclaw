@@ -73,6 +73,9 @@ struct DeviceClient {
     var setIdleTimerDisabled: (Bool) -> Void
     /// Whether the camera can be offered (present, and this build may use it).
     var cameraAvailable: () -> Bool
+    /// Whether predictive text is enabled in message composers (persisted locally).
+    var loadPredictiveText: () -> Bool = { true }
+    var savePredictiveText: (Bool) -> Void = { _ in }
 }
 
 // MARK: - Inert clients for tests and previews

@@ -87,6 +87,17 @@ final class ComposerPasteTests: XCTestCase {
         view.setWantsFocus(false)
         XCTAssertFalse(view.wantsFocus)
     }
+
+    func testPredictiveTextSettingUpdatesInlinePredictionAndAutocorrect() {
+        let view = ImagePasteTextView()
+        view.applyPredictiveText(false)
+        XCTAssertEqual(view.inlinePredictionType, .no)
+        XCTAssertEqual(view.autocorrectionType, .no)
+
+        view.applyPredictiveText(true)
+        XCTAssertEqual(view.inlinePredictionType, .default)
+        XCTAssertEqual(view.autocorrectionType, .default)
+    }
 }
 
 final class PastedImageTests: XCTestCase {

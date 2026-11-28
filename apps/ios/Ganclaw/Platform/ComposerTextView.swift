@@ -10,6 +10,7 @@ struct ComposerTextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var focused: Bool
     var placeholder: String
+    var predictiveText = true
     var pasteboard: PasteboardClient
     var onImage: (PastedImage) -> Void
 
@@ -22,6 +23,7 @@ struct ComposerTextView: UIViewRepresentable {
         view.textContainer.lineFragmentPadding = 0
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.accessibilityLabel = "Message"
+        view.applyPredictiveText(predictiveText)
         return view
     }
 
@@ -31,6 +33,7 @@ struct ComposerTextView: UIViewRepresentable {
         view.pasteboard = pasteboard
         view.onImage = onImage
         view.accessibilityHint = placeholder
+        view.applyPredictiveText(predictiveText)
         // Don't replace text mid-composition (IME, dictation): it would
         // commit or drop the marked text and move the caret.
         if view.markedTextRange == nil, view.text != text { view.text = text }
@@ -79,6 +82,16 @@ final class ImagePasteTextView: UITextView {
     func setWantsFocus(_ focused: Bool) {
         wantsFocus = focused
         applyFocus()
+    }
+
+    func applyPredictiveText(_ enabled: Bool) {
+        let prediction: UITextInlinePredictionType = enabled ? .default : .no
+        let autocorrect: UITextAutocorrectionType = enabled ? .default : .no
+        if inlinePredictionType != prediction || autocorrectionType != autocorrect {
+            inlinePredictionType = prediction
+            autocorrectionType = autocorrect
+            if isFirstResponder { reloadInputViews() }
+        }
     }
 
     override func didMoveToWindow() {

@@ -27,26 +27,50 @@ extension PasteboardClient {
 }
 
 extension DeviceClient {
+    private static let predictiveTextKey = "composer.predictiveText"
+
+    private static func loadPredictiveTextPreference() -> Bool {
+        UserDefaults.standard.object(forKey: predictiveTextKey) as? Bool ?? true
+    }
+
+    private static func savePredictiveTextPreference(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: predictiveTextKey)
+    }
+
     static func live(check: CapabilityCheck) -> DeviceClient {
         DeviceClient(
             name: { UIDevice.current.name },
             setIdleTimerDisabled: { UIApplication.shared.isIdleTimerDisabled = $0 },
             cameraAvailable: {
                 check.missing(.camera) == nil && UIImagePickerController.isSourceTypeAvailable(.camera)
-            }
+            },
+            loadPredictiveText: loadPredictiveTextPreference,
+            savePredictiveText: savePredictiveTextPreference
         )
     }
 }
 
 #else
 extension DeviceClient {
+    private static let predictiveTextKey = "composer.predictiveText"
+
+    private static func loadPredictiveTextPreference() -> Bool {
+        UserDefaults.standard.object(forKey: predictiveTextKey) as? Bool ?? true
+    }
+
+    private static func savePredictiveTextPreference(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: predictiveTextKey)
+    }
+
     static func live(check: CapabilityCheck) -> DeviceClient {
         let awake = KeepAwake()
         return DeviceClient(
             name: { Host.current().localizedName ?? "Mac" },
             setIdleTimerDisabled: { awake.set($0) },
             // The Mac app attaches files from disk; it has no camera picker.
-            cameraAvailable: { false }
+            cameraAvailable: { false },
+            loadPredictiveText: loadPredictiveTextPreference,
+            savePredictiveText: savePredictiveTextPreference
         )
     }
 }
