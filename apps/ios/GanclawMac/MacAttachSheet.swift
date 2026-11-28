@@ -47,7 +47,6 @@ struct MacAttachSheet: View {
 
             TextField("Add a note (optional)", text: Binding(get: { store.state.attach.note }, set: { store.send(.attachNote($0)) }), axis: .vertical)
                 .lineLimit(1...4)
-                .autocorrectionDisabled(!store.state.predictiveText)
                 .textFieldStyle(.roundedBorder)
 
             HStack {

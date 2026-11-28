@@ -258,6 +258,8 @@ final class SpeechPreferencesTests: XCTestCase {
 
     func testLoadsSavesAndPreservesPredictiveTextPreference() {
         var platform = Platform.inert
+        let speech = SpeechPreferences(voiceID: "sample-voice", speed: 0.9)
+        platform.speech.loadPreferences = { speech }
         platform.device.loadPredictiveText = { false }
         var written: Bool?
         platform.device.savePredictiveText = { written = $0 }
@@ -274,6 +276,7 @@ final class SpeechPreferencesTests: XCTestCase {
 
         store.send(.unpaired(reason: "reset"))
         XCTAssertFalse(store.state.predictiveText, "local typing preference survives unpair")
+        XCTAssertEqual(store.state.speechPreferences, speech, "local voice preferences survive unpair")
     }
 
     func testPreviewUsesSpeechWithoutRequestingMicrophone() {

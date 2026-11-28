@@ -20,7 +20,7 @@ struct SettingsView: View {
                     get: { store.state.predictiveText },
                     set: { store.setPredictiveText($0) }
                 ))
-                .control("settings.predictiveText")
+                .control("settings.predictiveText", action: { store.setPredictiveText(!store.state.predictiveText) })
             } header: { Text("Typing") } footer: {
                 Text("Turn off to hide inline predictions, QuickType suggestions, and autocorrect while composing messages.")
             }

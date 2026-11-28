@@ -167,8 +167,11 @@ final class ComposerNSTextView: NSTextView {
     }
 
     func applyPredictiveText(_ enabled: Bool) {
-        inlinePredictionType = enabled ? .default : .no
-        isAutomaticTextCompletionEnabled = enabled
+        let prediction: NSTextInputTraitType = enabled ? .default : .no
+        if inlinePredictionType != prediction || isAutomaticTextCompletionEnabled != enabled {
+            inlinePredictionType = prediction
+            isAutomaticTextCompletionEnabled = enabled
+        }
     }
 
     override func becomeFirstResponder() -> Bool {

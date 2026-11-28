@@ -87,9 +87,11 @@ final class ImagePasteTextView: UITextView {
     func applyPredictiveText(_ enabled: Bool) {
         let prediction: UITextInlinePredictionType = enabled ? .default : .no
         let autocorrect: UITextAutocorrectionType = enabled ? .default : .no
-        if inlinePredictionType != prediction || autocorrectionType != autocorrect {
+        let spellCheck: UITextSpellCheckingType = enabled ? .default : .no
+        if inlinePredictionType != prediction || autocorrectionType != autocorrect || spellCheckingType != spellCheck {
             inlinePredictionType = prediction
             autocorrectionType = autocorrect
+            spellCheckingType = spellCheck
             if isFirstResponder { reloadInputViews() }
         }
     }

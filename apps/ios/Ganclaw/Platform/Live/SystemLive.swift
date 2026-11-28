@@ -8,6 +8,18 @@ import AppKit
 import IOKit.pwr_mgt
 #endif
 
+extension DeviceClient {
+    private static let predictiveTextKey = "composer.predictiveText"
+
+    static func loadPredictiveTextPreference() -> Bool {
+        UserDefaults.standard.object(forKey: predictiveTextKey) as? Bool ?? true
+    }
+
+    static func savePredictiveTextPreference(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: predictiveTextKey)
+    }
+}
+
 #if canImport(UIKit)
 extension PasteboardClient {
     static var live: PasteboardClient {
@@ -27,16 +39,6 @@ extension PasteboardClient {
 }
 
 extension DeviceClient {
-    private static let predictiveTextKey = "composer.predictiveText"
-
-    private static func loadPredictiveTextPreference() -> Bool {
-        UserDefaults.standard.object(forKey: predictiveTextKey) as? Bool ?? true
-    }
-
-    private static func savePredictiveTextPreference(_ enabled: Bool) {
-        UserDefaults.standard.set(enabled, forKey: predictiveTextKey)
-    }
-
     static func live(check: CapabilityCheck) -> DeviceClient {
         DeviceClient(
             name: { UIDevice.current.name },
@@ -52,16 +54,6 @@ extension DeviceClient {
 
 #else
 extension DeviceClient {
-    private static let predictiveTextKey = "composer.predictiveText"
-
-    private static func loadPredictiveTextPreference() -> Bool {
-        UserDefaults.standard.object(forKey: predictiveTextKey) as? Bool ?? true
-    }
-
-    private static func savePredictiveTextPreference(_ enabled: Bool) {
-        UserDefaults.standard.set(enabled, forKey: predictiveTextKey)
-    }
-
     static func live(check: CapabilityCheck) -> DeviceClient {
         let awake = KeepAwake()
         return DeviceClient(

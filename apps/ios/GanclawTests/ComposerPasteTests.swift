@@ -93,10 +93,12 @@ final class ComposerPasteTests: XCTestCase {
         view.applyPredictiveText(false)
         XCTAssertEqual(view.inlinePredictionType, .no)
         XCTAssertEqual(view.autocorrectionType, .no)
+        XCTAssertEqual(view.spellCheckingType, .no)
 
         view.applyPredictiveText(true)
         XCTAssertEqual(view.inlinePredictionType, .default)
         XCTAssertEqual(view.autocorrectionType, .default)
+        XCTAssertEqual(view.spellCheckingType, .default)
     }
 }
 
