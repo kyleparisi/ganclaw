@@ -53,6 +53,7 @@ func listenApp(cfg config.App) (net.Listener, error) {
 
 // serveApp serves the app channel on ln until ctx is cancelled.
 func serveApp(ctx context.Context, cfg config.App, ln net.Listener, h http.Handler, log *slog.Logger) error {
+	defer ln.Close()
 	srv := &http.Server{
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -60,8 +61,19 @@ func serveApp(ctx context.Context, cfg config.App, ln net.Listener, h http.Handl
 		// No write timeout: WebSockets and large downloads are long-lived.
 	}
 	var err error
+	stop := make(chan struct{})
+	shutdownDone := make(chan struct{})
+	defer func() {
+		close(stop)
+		<-shutdownDone
+	}()
 	go func() {
-		<-ctx.Done()
+		defer close(shutdownDone)
+		select {
+		case <-ctx.Done():
+		case <-stop:
+			return
+		}
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(sctx)

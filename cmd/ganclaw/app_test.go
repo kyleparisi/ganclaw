@@ -6,6 +6,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -52,6 +55,43 @@ func TestAppStartup(t *testing.T) {
 
 		assert.Equal(t, http.StatusTeapot, rec.Code)
 		assert.Equal(t, "/app/v1/me", gotPath)
+	})
+}
+
+func TestCmdServe(t *testing.T) {
+	subject := cmdServe
+
+	t.Run("Reports TLS failure during provider startup", func(t *testing.T) {
+		dir := t.TempDir()
+		bin := filepath.Join(dir, "codex")
+		require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\nexec cat >/dev/null\n"), 0o700))
+		cert := filepath.Join(dir, "missing-cert")
+		cfg := filepath.Join(dir, "ganclaw.toml")
+		data := "state_dir = " + strconv.Quote(dir) + "\nproviders = [\"codex\"]\n" +
+			"[codex]\nbin = " + strconv.Quote(bin) + "\n" +
+			"[app]\nlisten = \"127.0.0.1:0\"\ntls_cert = " + strconv.Quote(cert) + "\ntls_key = " + strconv.Quote(filepath.Join(dir, "missing-key")) + "\n"
+		require.NoError(t, os.WriteFile(cfg, []byte(data), 0o600))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		err := subject(ctx, []string{"-config", cfg})
+
+		assert.ErrorContains(t, err, cert)
+	})
+
+	t.Run("Reports TLS failure with a nonblocking provider", func(t *testing.T) {
+		dir := t.TempDir()
+		cert := filepath.Join(dir, "missing-cert")
+		cfg := filepath.Join(dir, "ganclaw.toml")
+		data := "state_dir = " + strconv.Quote(dir) + "\nproviders = [\"claude\"]\n" +
+			"[app]\nlisten = \"127.0.0.1:0\"\ntls_cert = " + strconv.Quote(cert) + "\ntls_key = " + strconv.Quote(filepath.Join(dir, "missing-key")) + "\n"
+		require.NoError(t, os.WriteFile(cfg, []byte(data), 0o600))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		err := subject(ctx, []string{"-config", cfg})
+
+		assert.ErrorContains(t, err, cert)
 	})
 }
 

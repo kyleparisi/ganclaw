@@ -33,7 +33,7 @@ import (
 
 // cmdServe starts every configured bot and the API, and serves until
 // interrupted.
-func cmdServe(ctx context.Context, args []string) error {
+func cmdServe(ctx context.Context, args []string) (result error) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	path := fs.String("config", "ganclaw.toml", "config file")
 	fs.Parse(args)
@@ -67,9 +67,18 @@ func cmdServe(ctx context.Context, args []string) error {
 	defer st.Close()
 
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	var wg sync.WaitGroup
 	errc := make(chan error, len(cfg.Telegram)+2)
+	var closeChain func()
+	defer func() {
+		cancel()
+		wg.Wait()
+		if closeChain != nil {
+			closeChain()
+		}
+		close(errc)
+		result = errors.Join(append([]error{result}, collect(errc)...)...)
+	}()
 
 	// Bind the app channel before starting providers, which can take
 	// minutes; it answers 503 "starting" until everything is up.
@@ -89,11 +98,11 @@ func cmdServe(ctx context.Context, args []string) error {
 		}()
 	}
 
-	chain, closeChain, err := buildChain(ctx, cfg, log)
+	chain, closeProviders, err := buildChain(ctx, cfg, log)
 	if err != nil {
 		return err
 	}
-	defer closeChain()
+	closeChain = closeProviders
 
 	appendix := mediaAppendix
 	if tools := toolsAppendix(cfg); tools != "" {
@@ -194,7 +203,6 @@ func cmdServe(ctx context.Context, args []string) error {
 		if err := app.Start(ctx); err != nil {
 			return err
 		}
-		appHandler.Ready(app.Handler(version))
 	}
 
 	if err := st.InterruptTasks(ctx); err != nil {
@@ -274,13 +282,15 @@ func cmdServe(ctx context.Context, args []string) error {
 		}
 	}()
 
+	if app != nil {
+		appHandler.Ready(app.Handler(version))
+	}
 	log.Info("ganclaw running", "version", version, "bots", len(cfg.Telegram), "app", cfg.App.Enabled(), "agents", len(agents), "providers", cfg.Providers)
 	<-ctx.Done()
 	log.Info("shutting down")
 	wg.Wait()
 	r.Wait()
-	close(errc)
-	return errors.Join(collect(errc)...)
+	return nil
 }
 
 func collect(errc <-chan error) []error {
