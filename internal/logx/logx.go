@@ -22,14 +22,14 @@ func OrDiscard(l *slog.Logger) *slog.Logger {
 
 // LineWriter returns a writer that logs each complete line written to it
 // at level, under msg with the line in a "line" attribute. Suitable for a
-// subprocess's stderr.
-func LineWriter(l *slog.Logger, level slog.Level, msg string) io.Writer {
+// subprocess's stderr. Pass a *slog.LevelVar to change the level later.
+func LineWriter(l *slog.Logger, level slog.Leveler, msg string) io.Writer {
 	return &lineWriter{l: l, level: level, msg: msg}
 }
 
 type lineWriter struct {
 	l     *slog.Logger
-	level slog.Level
+	level slog.Leveler
 	msg   string
 	mu    sync.Mutex
 	buf   []byte
@@ -45,7 +45,7 @@ func (w *lineWriter) Write(p []byte) (int, error) {
 			break
 		}
 		if line := bytes.TrimSpace(w.buf[:i]); len(line) > 0 {
-			w.l.Log(context.Background(), w.level, w.msg, "line", string(line))
+			w.l.Log(context.Background(), w.level.Level(), w.msg, "line", string(line))
 		}
 		w.buf = w.buf[i+1:]
 	}

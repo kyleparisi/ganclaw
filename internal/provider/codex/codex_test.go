@@ -1,10 +1,14 @@
 package codex
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -95,6 +99,77 @@ func TestNew(t *testing.T) {
 		assert.ErrorContains(t, err, "codex initialize")
 		assert.ErrorContains(t, err, "unsupported client")
 	})
+
+	t.Run("Gives up and stops the app-server when initialize gets no reply", func(t *testing.T) {
+		server := &fakeAppServer{
+			OnInitialize: func(initializeParams) { time.Sleep(300 * time.Millisecond) },
+		}
+
+		_, err := subject(context.Background(), Config{Exec: server.Exec(), InitTimeout: 20 * time.Millisecond})
+
+		assert.ErrorContains(t, err, "codex initialize: no reply after")
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Empty(t, server.Notifications(), "initialized must not be sent")
+	})
+
+	t.Run("Logs while waiting for initialize", func(t *testing.T) {
+		old := initWaitLogEvery
+		initWaitLogEvery = 10 * time.Millisecond
+		t.Cleanup(func() { initWaitLogEvery = old })
+		var out syncBuffer
+		server := &fakeAppServer{
+			OnInitialize: func(initializeParams) { time.Sleep(60 * time.Millisecond) },
+		}
+
+		p, err := subject(context.Background(), Config{
+			Exec:   server.Exec(),
+			Logger: slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelInfo})),
+		})
+		require.NoError(t, err)
+		defer p.Close()
+
+		assert.Contains(t, out.String(), `msg="waiting for codex app-server to initialize"`)
+		assert.Contains(t, out.String(), "timeout=3m0s")
+		assert.Contains(t, out.String(), `msg="codex app-server ready"`)
+	})
+
+	t.Run("Stderr is logged at info until initialize completes, then at debug", func(t *testing.T) {
+		var out syncBuffer
+		server := &fakeAppServer{}
+		server.OnInitialize = func(initializeParams) {
+			_, _ = io.WriteString(server.Cmd.Stderr, "opening state db\n")
+		}
+
+		p, err := subject(context.Background(), Config{
+			Exec:   server.Exec(),
+			Logger: slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelInfo})),
+		})
+		require.NoError(t, err)
+		defer p.Close()
+		_, _ = io.WriteString(server.Cmd.Stderr, "routine chatter\n")
+
+		assert.Contains(t, out.String(), `line="opening state db"`)
+		assert.Contains(t, out.String(), `level=INFO msg="codex stderr"`)
+		assert.NotContains(t, out.String(), "routine chatter")
+	})
+}
+
+// syncBuffer is a bytes.Buffer safe for a logger and a test to share.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func TestProviderRun(t *testing.T) {
