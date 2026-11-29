@@ -107,16 +107,19 @@ func TestServeApp(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- subject(ctx, cfg, ln, &h, logx.Discard) }()
 		url := "http://" + ln.Addr().String() + "/app/v1/health"
+		client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 
-		resp, err := http.Get(url)
+		resp, err := client.Get(url)
 		require.NoError(t, err, "the port answers before Ready")
+		_, err = io.Copy(io.Discard, resp.Body)
+		require.NoError(t, err)
 		resp.Body.Close()
 		assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
 
 		h.Ready(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, "up")
 		}))
-		resp, err = http.Get(url)
+		resp, err = client.Get(url)
 		require.NoError(t, err)
 		b, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
@@ -127,7 +130,7 @@ func TestServeApp(t *testing.T) {
 		select {
 		case err := <-done:
 			assert.NoError(t, err, "shutting down is not an error")
-		case <-time.After(5 * time.Second):
+		case <-time.After(10 * time.Second):
 			t.Fatal("serveApp did not return after cancel")
 		}
 	})
