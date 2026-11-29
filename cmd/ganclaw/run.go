@@ -66,6 +66,29 @@ func cmdServe(ctx context.Context, args []string) error {
 	}
 	defer st.Close()
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var wg sync.WaitGroup
+	errc := make(chan error, len(cfg.Telegram)+2)
+
+	// Bind the app channel before starting providers, which can take
+	// minutes; it answers 503 "starting" until everything is up.
+	var appHandler appStartup
+	if cfg.App.Enabled() {
+		ln, err := listenApp(cfg.App)
+		if err != nil {
+			return err
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := serveApp(ctx, cfg.App, ln, &appHandler, log); err != nil {
+				errc <- err
+				cancel()
+			}
+		}()
+	}
+
 	chain, closeChain, err := buildChain(ctx, cfg, log)
 	if err != nil {
 		return err
@@ -107,8 +130,6 @@ func cmdServe(ctx context.Context, args []string) error {
 		log.Info("voice transcription enabled", "model", filepath.Base(tc.Model))
 	}
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	r := router.New(ctx, router.Config{
 		Agents:      agents,
 		Store:       st,
@@ -119,14 +140,12 @@ func cmdServe(ctx context.Context, args []string) error {
 		Logger:      log,
 	})
 
-	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		housekeeping(ctx, log, st, agents, cfg.AttachmentRetention.Duration)
 	}()
 
-	errc := make(chan error, len(cfg.Telegram)+2)
 	bots := map[string]*telegram.Bot{}
 	botNames := make([]string, 0, len(cfg.Telegram))
 	for _, t := range cfg.Telegram {
@@ -175,14 +194,7 @@ func cmdServe(ctx context.Context, args []string) error {
 		if err := app.Start(ctx); err != nil {
 			return err
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := serveApp(ctx, cfg.App, app.Handler(version), log); err != nil {
-				errc <- err
-				cancel()
-			}
-		}()
+		appHandler.Ready(app.Handler(version))
 	}
 
 	if err := st.InterruptTasks(ctx); err != nil {

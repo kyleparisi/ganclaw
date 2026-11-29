@@ -5,12 +5,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"text/tabwriter"
 	"time"
 
@@ -18,18 +20,46 @@ import (
 	"github.com/kyleparisi/ganclaw/internal/config"
 )
 
-// serveApp serves the app channel until ctx is cancelled.
-func serveApp(ctx context.Context, cfg config.App, h http.Handler, log *slog.Logger) error {
+// appStartup is the app channel's handler from the moment its port is
+// bound. Until Ready installs the real handler it answers 503 "starting",
+// so while providers start (codex can take minutes on a cold start)
+// clients get a clear message instead of a reverse proxy's 502.
+type appStartup struct {
+	h atomic.Pointer[http.Handler]
+}
+
+// Ready switches every later request to h.
+func (s *appStartup) Ready(h http.Handler) { s.h.Store(&h) }
+
+func (s *appStartup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h := s.h.Load(); h != nil {
+		(*h).ServeHTTP(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Retry-After", "5")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_, _ = io.WriteString(w, `{"ok":false,"error":{"code":"starting","message":"ganclaw is starting up; try again in a few seconds"}}`+"\n")
+}
+
+// listenApp binds the app channel's address.
+func listenApp(cfg config.App) (net.Listener, error) {
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return nil, fmt.Errorf("app listen %s: %w", cfg.Listen, err)
+	}
+	return ln, nil
+}
+
+// serveApp serves the app channel on ln until ctx is cancelled.
+func serveApp(ctx context.Context, cfg config.App, ln net.Listener, h http.Handler, log *slog.Logger) error {
 	srv := &http.Server{
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		// No write timeout: WebSockets and large downloads are long-lived.
 	}
-	ln, err := net.Listen("tcp", cfg.Listen)
-	if err != nil {
-		return fmt.Errorf("app listen %s: %w", cfg.Listen, err)
-	}
+	var err error
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

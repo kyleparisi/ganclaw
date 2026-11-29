@@ -37,6 +37,20 @@ func TestLineWriter(t *testing.T) {
 
 		assert.Empty(t, out.String())
 	})
+
+	t.Run("A LevelVar changes the level of later lines", func(t *testing.T) {
+		var out bytes.Buffer
+		l := slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		var level slog.LevelVar
+		w := subject(l, &level, "child stderr")
+
+		_, _ = io.WriteString(w, "while starting\n")
+		level.Set(slog.LevelDebug)
+		_, _ = io.WriteString(w, "once ready\n")
+
+		assert.Contains(t, out.String(), `line="while starting"`)
+		assert.NotContains(t, out.String(), "once ready")
+	})
 }
 
 func TestOrDiscard(t *testing.T) {

@@ -46,7 +46,8 @@ type Config struct {
 	Environ func() []string
 	// Exec starts the app-server. Zero value uses real processes.
 	Exec procexec.Exec
-	// Logger receives provider events and app-server stderr (at debug).
+	// Logger receives provider events and app-server stderr (at info until
+	// initialize completes, then at debug).
 	Logger *slog.Logger
 	// MaxLoadedThreads is how many threads may stay loaded before the
 	// app-server is restarted at the next idle moment. Default 4.
@@ -54,7 +55,15 @@ type Config struct {
 	// IdleRestart restarts the app-server after this long without a turn,
 	// unloading every thread. Default 10 minutes.
 	IdleRestart time.Duration
+	// InitTimeout bounds the initialize handshake. Codex can take well over
+	// a minute to answer on a cold start (it opens its large state
+	// databases first), so keep this generous. Default 3 minutes.
+	InitTimeout time.Duration
 }
+
+// initWaitLogEvery is how often start logs while codex hasn't answered
+// initialize yet; codex itself writes nothing to stderr meanwhile.
+var initWaitLogEvery = 15 * time.Second
 
 type Provider struct {
 	cfg Config
@@ -129,6 +138,9 @@ func New(ctx context.Context, cfg Config) (*Provider, error) {
 	if cfg.IdleRestart <= 0 {
 		cfg.IdleRestart = 10 * time.Minute
 	}
+	if cfg.InitTimeout <= 0 {
+		cfg.InitTimeout = 3 * time.Minute
+	}
 	p := &Provider{
 		cfg:   cfg,
 		log:   logx.OrDiscard(cfg.Logger).With("provider", "codex"),
@@ -149,11 +161,14 @@ func (p *Provider) start(ctx context.Context) (*server, error) {
 	if p.cfg.CodexHome != "" {
 		env = append(env, "CODEX_HOME="+p.cfg.CodexHome)
 	}
+	// Stderr is logged at info until the handshake completes, so a slow
+	// or failing start shows up in the journal, then drops to debug.
+	stderrLevel := new(slog.LevelVar)
 	proc, err := p.cfg.Exec.Start(context.Background(), procexec.Cmd{
 		Bin:    p.cfg.Bin,
 		Args:   appServerArgs(p.cfg.Overrides),
 		Env:    env,
-		Stderr: logx.LineWriter(log, slog.LevelDebug, "codex stderr"),
+		Stderr: logx.LineWriter(log, stderrLevel, "codex stderr"),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("start codex app-server: %w", err)
@@ -180,10 +195,9 @@ func (p *Provider) start(ctx context.Context) (*server, error) {
 		}
 	}()
 
-	var init initializeResponse
-	if err := srv.rpc.call(ctx, "initialize", initializeParams{
-		ClientInfo: clientInfo{Name: "ganclaw", Title: "ganclaw", Version: p.cfg.ClientVersion},
-	}, &init); err != nil {
+	started := time.Now()
+	init, err := p.initialize(ctx, srv)
+	if err != nil {
 		p.stop(srv)
 		return nil, fmt.Errorf("codex initialize: %w", err)
 	}
@@ -191,8 +205,43 @@ func (p *Provider) start(ctx context.Context) (*server, error) {
 		p.stop(srv)
 		return nil, err
 	}
-	log.Info("codex app-server ready", "user_agent", init.UserAgent)
+	stderrLevel.Set(slog.LevelDebug)
+	log.Info("codex app-server ready", "user_agent", init.UserAgent, "took", time.Since(started).Round(time.Millisecond))
 	return srv, nil
+}
+
+// initialize sends the initialize request, giving up after InitTimeout
+// (or ctx's deadline, if sooner) and logging every initWaitLogEvery while
+// it waits.
+func (p *Provider) initialize(ctx context.Context, srv *server) (initializeResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, p.cfg.InitTimeout)
+	defer cancel()
+	started := time.Now()
+	waiting := make(chan struct{})
+	defer close(waiting)
+	every := initWaitLogEvery
+	go func() {
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-waiting:
+				return
+			case <-t.C:
+				p.log.Info("waiting for codex app-server to initialize",
+					"elapsed", time.Since(started).Round(time.Second), "timeout", p.cfg.InitTimeout)
+			}
+		}
+	}()
+
+	var init initializeResponse
+	err := srv.rpc.call(ctx, "initialize", initializeParams{
+		ClientInfo: clientInfo{Name: "ganclaw", Title: "ganclaw", Version: p.cfg.ClientVersion},
+	}, &init)
+	if errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("no reply after %s: %w", time.Since(started).Round(time.Second), err)
+	}
+	return init, err
 }
 
 func (p *Provider) Name() string { return "codex" }

@@ -1,0 +1,104 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/kyleparisi/ganclaw/internal/config"
+	"github.com/kyleparisi/ganclaw/internal/logx"
+)
+
+func TestAppStartup(t *testing.T) {
+	t.Run("Answers 503 starting until Ready", func(t *testing.T) {
+		subject := &appStartup{}
+		rec := httptest.NewRecorder()
+
+		subject.ServeHTTP(rec, httptest.NewRequest("GET", "/app/v1/health", nil))
+
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		assert.Equal(t, "5", rec.Header().Get("Retry-After"))
+		assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+		var body struct {
+			OK    bool `json:"ok"`
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body), "the apps decode this shape for their error message")
+		assert.False(t, body.OK)
+		assert.Equal(t, "starting", body.Error.Code)
+		assert.Contains(t, body.Error.Message, "starting up")
+	})
+
+	t.Run("Ready hands later requests to the real handler", func(t *testing.T) {
+		subject := &appStartup{}
+		var gotPath string
+		subject.Ready(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			w.WriteHeader(http.StatusTeapot)
+		}))
+		rec := httptest.NewRecorder()
+
+		subject.ServeHTTP(rec, httptest.NewRequest("GET", "/app/v1/me", nil))
+
+		assert.Equal(t, http.StatusTeapot, rec.Code)
+		assert.Equal(t, "/app/v1/me", gotPath)
+	})
+}
+
+func TestServeApp(t *testing.T) {
+	subject := serveApp
+
+	t.Run("Serves starting then the real handler on the same listener", func(t *testing.T) {
+		cfg := config.App{Listen: "127.0.0.1:0"}
+		ln, err := listenApp(cfg)
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(context.Background())
+		var h appStartup
+		done := make(chan error, 1)
+		go func() { done <- subject(ctx, cfg, ln, &h, logx.Discard) }()
+		url := "http://" + ln.Addr().String() + "/app/v1/health"
+
+		resp, err := http.Get(url)
+		require.NoError(t, err, "the port answers before Ready")
+		resp.Body.Close()
+		assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+
+		h.Ready(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "up")
+		}))
+		resp, err = http.Get(url)
+		require.NoError(t, err)
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "up", string(b))
+
+		cancel()
+		select {
+		case err := <-done:
+			assert.NoError(t, err, "shutting down is not an error")
+		case <-time.After(5 * time.Second):
+			t.Fatal("serveApp did not return after cancel")
+		}
+	})
+
+	t.Run("Binding a busy address fails up front", func(t *testing.T) {
+		busy, err := listenApp(config.App{Listen: "127.0.0.1:0"})
+		require.NoError(t, err)
+		defer busy.Close()
+
+		_, err = listenApp(config.App{Listen: busy.Addr().String()})
+
+		assert.ErrorContains(t, err, "app listen "+busy.Addr().String())
+	})
+}
