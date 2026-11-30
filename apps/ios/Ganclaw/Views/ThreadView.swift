@@ -7,6 +7,7 @@ struct ThreadView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var unreadBoundary: Int64?
     @State private var capturedBoundary = false
+    @State private var positionedAtEntry = false
     @State private var nearBottom = false
     @State private var recorder = VoiceRecorder()
     @State private var composerFocused = false
@@ -209,6 +210,8 @@ struct ThreadView: View {
     }
 
     private func scrollToEntry(_ proxy: ScrollViewProxy, _ t: ThreadState) {
+        guard !positionedAtEntry, capturedBoundary, t.loaded else { return }
+        positionedAtEntry = true
         DispatchQueue.main.async {
             if firstUnread(t) != nil { proxy.scrollTo("unread", anchor: .top) }
             else { proxy.scrollTo("bottom", anchor: .bottom) }
