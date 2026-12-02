@@ -290,6 +290,24 @@ final class DriveModeSelfHearingTests: XCTestCase {
         XCTAssertEqual(store.state.drive.heard, "next question")
     }
 
+    func testStopDriveSpeakingRecoversPhaseEvenWithoutSyncDoneCallback() async {
+        var stopped = false
+        var platform = Platform.inert
+        platform.speech.speak = { _, _ in } // never invokes done
+        platform.speech.stopSpeaking = { stopped = true }
+        let store = AppStore(platform: platform)
+        store.send(.agentsLoaded([AgentSummary(name: "support", state: .idle, lastMessage: nil, needsYou: false)]))
+
+        await store.startDrive("support")
+        store.send(.driveAnswered("A long spoken reply.", details: false))
+        store.repeatLastAnswer()
+        XCTAssertEqual(store.state.drive.phase, .speaking)
+
+        store.stopDriveSpeaking()
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(store.state.drive.phase, .listening)
+    }
+
     func testRepeatLastAnswerIsIgnoredWhenDriveIsInactive() {
         var spoke = false
         var platform = Platform.inert
@@ -302,7 +320,7 @@ final class DriveModeSelfHearingTests: XCTestCase {
         XCTAssertFalse(spoke)
     }
 
-    func testFailedSendDoesNotOverwriteSpeakingPhase() async {
+    func testFailedSendReturnsToListeningOnlyWhenStillThinking() async throws {
         var onHeard: (@MainActor (String, Bool) -> Void)?
         var platform = Platform.inert
         platform.speech.listen = { onHeard = $0 }
@@ -312,14 +330,19 @@ final class DriveModeSelfHearingTests: XCTestCase {
 
         await store.startDrive("support")
         // Unpaired store: sendMessage returns nil asynchronously.
-        onHeard?("check status", true)
+        onHeard?("first try", true)
         XCTAssertEqual(store.state.drive.phase, .thinking)
+        for _ in 0..<20 where store.state.drive.phase == .thinking {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(store.state.drive.phase, .listening, "failed send while thinking returns to listening")
 
-        // Move into speaking before the failed send Task finishes.
+        // If the phase moved to .speaking before the failed send finishes, keep .speaking.
+        onHeard?("second try", true)
+        XCTAssertEqual(store.state.drive.phase, .thinking)
         store.send(.driveAnswered("Update ready.", details: false))
         XCTAssertEqual(store.state.drive.phase, .speaking)
-
-        for _ in 0..<5 { await Task.yield() }
+        try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(store.state.drive.phase, .speaking)
     }
 }

@@ -213,7 +213,14 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
         switch type {
         case .began:
             teardownTask()
-            if utterance != nil { stopSpeaking() }
+            stopAudio()
+            if utterance != nil {
+                stopSpeaking()
+            } else if onHeard != nil {
+                // Apple does not guarantee a matching .ended notification; keep
+                // retrying so Drive Mode recovers once the session is free.
+                apply(gate.planStart(requestedDelay: 2, at: Date()))
+            }
         case .ended:
             guard onHeard != nil else { return }
             if !audio.isRunning {
