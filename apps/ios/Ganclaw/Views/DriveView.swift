@@ -202,13 +202,8 @@ struct DriveView: View {
     private func subtitle(_ d: DriveState) -> String {
         if d.muted { return "Mic paused · tap Resume to talk" }
         guard d.phase == .speaking else { return "Always listening · just talk" }
-        #if os(macOS)
-        // No echo cancellation on the Mac: the mic would hear the reply, so
-        // it waits for the agent to finish.
+        // Recognition pauses while TTS speaks so the mic doesn't hear replies.
         return "Your turn when it's done"
-        #else
-        return "Always listening · just talk to interrupt"
-        #endif
     }
 }
 

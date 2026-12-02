@@ -32,9 +32,9 @@ struct Platform {
     }
 }
 
-/// Drive mode: listen continuously, speak replies, let the user talk over
-/// them. `listen` reports the transcript so far, then `final: true` after a
-/// pause.
+/// Drive mode: listen continuously, pause recognition while replies speak so
+/// the mic doesn't hear TTS, then resume. `listen` reports the transcript so
+/// far, then `final: true` after a pause.
 @MainActor
 struct SpeechClient {
     var requestAccess: () async throws -> Void

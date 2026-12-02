@@ -44,14 +44,14 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
     private var retryTimer: Timer?
     private var configObserver: NSObjectProtocol?
     private let sink = BufferSink()
-    private var generation = 0
+    private var gate = SpeechGate()
     private var taskStarted = Date()
     private var restarts = RecognitionRestarts()
     private var latest = ""
     private var onHeard: ((String, Bool) -> Void)?
     private var speakingDone: (() -> Void)?
     private var utterance: ObjectIdentifier?
-    private(set) var isSpeaking = false
+    var isSpeaking: Bool { gate.speaking }
     /// Set while a playback-only session is active (or being activated).
     private var outputActive = false
     private var releaseTimer: Timer?
@@ -62,18 +62,6 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
 
     /// How long a pause ends an utterance.
     private let silence: TimeInterval = 1.3
-
-    /// With echo cancellation (iOS voice processing) the mic keeps
-    /// listening while a reply plays, so the user can talk over it. Without
-    /// it (the Mac) the mic would hear the reply itself and cut it off, so
-    /// recognition pauses while speaking and resumes after: turn-taking.
-    #if os(macOS)
-    private let echoCancelled = false
-    #else
-    private let echoCancelled = true
-    #endif
-    /// Lets the reply's tail clear the room before listening again.
-    private let afterSpeaking: TimeInterval = 0.4
 
     init(check: CapabilityCheck) {
         self.check = check
@@ -100,10 +88,22 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
         try check.require(.speechRecognition)
         self.onHeard = onHeard
         restarts = RecognitionRestarts()
-        try startAudio()
+        teardownTask()
         do {
-            try startTask()
+            try startAudio()
+            let action = gate.beginListening(at: Date())
+            switch action {
+            case .none:
+                break
+            case .startNow:
+                try startTask()
+            case let .wait(delay, token):
+                scheduleTimer(after: delay, token: token)
+            }
         } catch {
+            self.onHeard = nil
+            gate.stopListening()
+            teardownTask()
             stopAudio()
             throw error
         }
@@ -111,7 +111,8 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
 
     func stopListening() {
         onHeard = nil
-        stopTask()
+        gate.stopListening()
+        teardownTask()
         stopAudio()
     }
 
@@ -138,10 +139,11 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
 
         let input = audio.inputNode
         #if !os(macOS)
-        // Echo cancellation lets the user talk over a spoken reply. On the
-        // Mac it changes the input format under the engine, and a tap that
-        // no longer matches the hardware raises an Objective-C exception
-        // Swift can't catch, so the Mac relies on headphones instead.
+        // Voice processing helps suppress road and ambient noise on iOS. On
+        // the Mac it changes the input format under the engine, and a tap that
+        // no longer matches the hardware raises an Objective-C exception Swift
+        // can't catch. Recognition still pauses during TTS on every platform
+        // because AVSpeechSynthesizer does not render through this engine.
         try? input.setVoiceProcessingEnabled(true)
         #endif
         let hardware = input.inputFormat(forBus: 0)
@@ -181,23 +183,38 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
     private func audioConfigurationChanged() {
         guard onHeard != nil else { return }
         stopAudio()
-        do { try startAudio() } catch { scheduleTask(after: 1) }
+        do {
+            try startAudio()
+        } catch {
+            teardownTask()
+            apply(gate.planStart(requestedDelay: 1, at: Date()))
+            return
+        }
+        // Hardware format may have changed; restart an active task so the
+        // recognition request doesn't receive mixed formats. While speaking or
+        // cooling down, task is nil and recognition stays suspended.
+        if task != nil {
+            teardownTask()
+            apply(gate.planStart(requestedDelay: 0, at: Date()))
+        }
     }
 
     // MARK: Recognition: one task per utterance
 
     private func startTask() throws {
         guard task == nil else { return }
+        guard gate.listening, !gate.isSuspended(at: Date()) else { return }
+        if !audio.isRunning { try startAudio() }
         guard let recognizer, recognizer.isAvailable else {
             throw PlatformError.unavailable("Speech recognition isn't available right now.")
         }
+        let now = Date()
+        guard let gen = gate.startTask(at: now) else { return }
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         if restarts.onDeviceAllowed, recognizer.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
-        generation += 1
-        let gen = generation
         latest = ""
-        taskStarted = Date()
+        taskStarted = now
         request = req
         sink.request = req
         task = recognizer.recognitionTask(with: req) { @Sendable [weak self] result, error in
@@ -207,11 +224,11 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
-    /// Stops the current task. Its callbacks may still arrive (a cancelled
-    /// task reports an error); the generation check drops them, otherwise
-    /// each cancel would restart the task that replaced it, forever.
-    private func stopTask() {
-        generation += 1
+    /// Stops the current task and cancels its timers. Callbacks from a
+    /// cancelled task may still arrive; bumping the gate generation drops them,
+    /// otherwise each cancel would restart the task that replaced it, forever.
+    private func teardownTask() {
+        gate.invalidateTaskAndSchedule()
         silenceTimer?.invalidate()
         silenceTimer = nil
         retryTimer?.invalidate()
@@ -225,48 +242,77 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func handle(_ gen: Int, text: String?, ended: Bool, failed: Bool) {
-        guard gen == generation, onHeard != nil else { return }
+        let now = Date()
+        guard gate.acceptsTaskCallback(generation: gen, at: now), onHeard != nil else { return }
         if let text, text != latest {
             latest = text
             restarts.heard()
-            if isSpeaking, !text.isEmpty { stopSpeaking() } // barge-in
             onHeard?(text, false)
             silenceTimer?.invalidate()
             silenceTimer = Timer.scheduledTimer(withTimeInterval: silence, repeats: false) { @Sendable [weak self] _ in
-                Task { @MainActor in self?.finishUtterance() }
+                Task { @MainActor in self?.finishUtterance(gen) }
             }
         }
         if ended {
             if !latest.isEmpty {
-                finishUtterance()
+                finishUtterance(gen)
             } else {
-                let delay = restarts.ended(after: Date().timeIntervalSince(taskStarted), failed: failed)
-                stopTask()
-                scheduleTask(after: delay)
+                let delay = restarts.ended(after: now.timeIntervalSince(taskStarted), failed: failed)
+                teardownTask()
+                apply(gate.planStart(requestedDelay: delay, at: now))
             }
         }
     }
 
-    private func finishUtterance() {
+    private func finishUtterance(_ gen: Int) {
+        let now = Date()
+        guard gate.acceptsTaskCallback(generation: gen, at: now), onHeard != nil else { return }
         let text = latest.trimmingCharacters(in: .whitespacesAndNewlines)
         _ = restarts.ended(after: .infinity, failed: false)
-        stopTask()
-        scheduleTask(after: 0)
+        teardownTask()
         if !text.isEmpty { onHeard?(text, true) }
+        apply(gate.planStart(requestedDelay: 0, at: Date()))
     }
 
-    private func scheduleTask(after delay: TimeInterval) {
+    private func apply(_ action: SpeechGate.ResumeAction) {
         retryTimer?.invalidate()
         retryTimer = nil
-        guard onHeard != nil else { return }
-        if isSpeaking, !echoCancelled { return } // resumes in finishedSpeaking
-        if delay <= 0 {
-            if (try? startTask()) == nil { scheduleTask(after: 1) }
-            return
+        switch action {
+        case .none:
+            break
+        case .startNow:
+            if (try? startTask()) == nil {
+                apply(gate.planStart(requestedDelay: 1, at: Date()))
+            }
+        case let .wait(delay, token):
+            scheduleTimer(after: delay, token: token)
         }
+    }
+
+    private func scheduleTimer(after delay: TimeInterval, token: Int) {
+        retryTimer?.invalidate()
         retryTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { @Sendable [weak self] _ in
-            Task { @MainActor in self?.scheduleTask(after: 0) }
+            Task { @MainActor in self?.resumeTimerFired(token: token) }
         }
+    }
+
+    private func resumeTimerFired(token: Int) {
+        guard token == gate.scheduleToken else { return }
+        retryTimer = nil
+        apply(gate.timerFired(token: token, at: Date()))
+    }
+
+    private func postSpeechCooldown() -> TimeInterval {
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        let externalPorts: [AVAudioSession.Port] = [
+            .bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .carAudio, .airPlay,
+        ]
+        let external = session.currentRoute.outputs.contains { externalPorts.contains($0.portType) }
+        return SpeechGate.cooldown(outputLatency: session.outputLatency, externalRoute: external)
+        #else
+        return SpeechGate.cooldown(outputLatency: 0, externalRoute: false)
+        #endif
     }
 
     var preferences: SpeechPreferences {
@@ -283,16 +329,16 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
 
     func speak(_ text: String, done: @escaping () -> Void) {
         stopSpeaking()
+        gate.beginSpeaking()
+        teardownTask() // the mic stays on; recognition pauses until playback + cooldown finish
         let u = AVSpeechUtterance(string: text)
         let settings = preferences
         if !settings.voiceID.isEmpty { u.voice = AVSpeechSynthesisVoice(identifier: settings.voiceID) }
         u.rate = settings.rate(default: AVSpeechUtteranceDefaultSpeechRate,
                                min: AVSpeechUtteranceMinimumSpeechRate, max: AVSpeechUtteranceMaximumSpeechRate)
-        isSpeaking = true
         speakingDone = done
         let id = ObjectIdentifier(u)
         utterance = id
-        if !echoCancelled { stopTask() } // the mic stays on; recognition waits
         if audio.isRunning {
             synth.speak(u)
         } else {
@@ -357,34 +403,40 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     func stopSpeaking() {
-        if let id = utterance, pending != nil {
+        guard let id = utterance else { return }
+        if pending != nil {
             // Not handed to the synthesizer yet: end it the way a cancel
             // would, on a later turn of the main actor.
             pending = nil
-            Task { @MainActor in self.finishedSpeaking(id) }
+            Task { @MainActor in self.finishedSpeaking(id, playedAudio: false) }
             return
         }
-        guard synth.isSpeaking else { return }
-        synth.stopSpeaking(at: .immediate)
+        // If AVSpeechSynthesizer is already idle (e.g. cancelled before audio
+        // started or finished without a delegate callback), still finish so
+        // recognition can never stay suspended forever.
+        if !synth.stopSpeaking(at: .immediate) {
+            Task { @MainActor in self.finishedSpeaking(id, playedAudio: true) }
+        }
     }
 
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) {
         let id = ObjectIdentifier(u)
-        Task { @MainActor in self.finishedSpeaking(id) }
+        Task { @MainActor in self.finishedSpeaking(id, playedAudio: true) }
     }
 
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didCancel u: AVSpeechUtterance) {
         let id = ObjectIdentifier(u)
-        Task { @MainActor in self.finishedSpeaking(id) }
+        Task { @MainActor in self.finishedSpeaking(id, playedAudio: true) }
     }
 
     /// Ignores the end of an utterance a newer one replaced.
-    private func finishedSpeaking(_ id: ObjectIdentifier) {
+    private func finishedSpeaking(_ id: ObjectIdentifier, playedAudio: Bool) {
         guard id == utterance else { return }
         utterance = nil
-        isSpeaking = false
+        let cooldown = playedAudio ? postSpeechCooldown() : 0
+        let action = gate.finishSpeaking(at: Date(), cooldown: cooldown)
+        apply(action)
         releaseOutput()
-        if !echoCancelled, onHeard != nil, task == nil { scheduleTask(after: afterSpeaking) }
         let done = speakingDone
         speakingDone = nil
         done?()
