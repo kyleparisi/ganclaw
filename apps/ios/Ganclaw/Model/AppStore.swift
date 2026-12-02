@@ -376,13 +376,16 @@ final class AppStore {
         send(.driveStart(agent))
         do {
             try await platform.speech.requestAccess()
-            guard state.drive.active, !state.drive.muted else { return }
-            try listen()
+            guard state.drive.active else { return }
+            if !state.drive.muted { try listen() }
             platform.device.setIdleTimerDisabled(true)
         } catch {
+            guard state.drive.active else { return }
             send(.driveError(describe(error)))
         }
-        Task { await loadThread(agent) }
+        if state.drive.active {
+            Task { await loadThread(agent) }
+        }
     }
 
     func exitDrive() {
@@ -406,6 +409,14 @@ final class AppStore {
         guard state.drive.active, let a = state.drive.lastAnswer else { return }
         send(.drivePhase(.speaking))
         platform.speech.speak(a) { [weak self] in self?.spokeReply() }
+    }
+
+    func stopDriveSpeaking() {
+        announcements = []
+        platform.speech.stopSpeaking()
+        if state.drive.active, state.drive.phase == .speaking {
+            send(.drivePhase(.listening))
+        }
     }
 
     private func listen() throws {

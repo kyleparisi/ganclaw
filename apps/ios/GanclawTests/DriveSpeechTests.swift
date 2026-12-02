@@ -249,4 +249,77 @@ final class DriveModeSelfHearingTests: XCTestCase {
         XCTAssertFalse(idleDisabled)
         XCTAssertFalse(store.state.drive.active)
     }
+
+    func testMutingDuringPermissionPromptSkipsListenButKeepsScreenAwake() async {
+        var listened = false
+        var idleDisabled: [Bool] = []
+        var platform = Platform.inert
+        var store: AppStore!
+        platform.speech.requestAccess = { store.setDriveMuted(true) }
+        platform.speech.listen = { _ in listened = true }
+        platform.device.setIdleTimerDisabled = { idleDisabled.append($0) }
+        store = AppStore(platform: platform)
+        store.send(.agentsLoaded([AgentSummary(name: "support", state: .idle, lastMessage: nil, needsYou: false)]))
+
+        await store.startDrive("support")
+
+        XCTAssertFalse(listened)
+        XCTAssertEqual(idleDisabled, [true])
+        XCTAssertTrue(store.state.drive.active)
+        XCTAssertTrue(store.state.drive.muted)
+    }
+
+    func testStopDriveSpeakingStopsTTSAndReturnsToListening() async {
+        let fake = FakeSpeech()
+        var platform = Platform.inert
+        platform.speech = fake.client
+        let store = AppStore(platform: platform)
+        store.send(.agentsLoaded([AgentSummary(name: "support", state: .idle, lastMessage: nil, needsYou: false)]))
+
+        await store.startDrive("support")
+        store.send(.driveAnswered("A long spoken reply.", details: false))
+        store.repeatLastAnswer()
+        XCTAssertTrue(fake.isSpeaking)
+        XCTAssertEqual(store.state.drive.phase, .speaking)
+
+        store.stopDriveSpeaking()
+        XCTAssertFalse(fake.isSpeaking)
+        XCTAssertEqual(store.state.drive.phase, .listening)
+
+        fake.hear("next question", final: false)
+        XCTAssertEqual(store.state.drive.heard, "next question")
+    }
+
+    func testRepeatLastAnswerIsIgnoredWhenDriveIsInactive() {
+        var spoke = false
+        var platform = Platform.inert
+        platform.speech.speak = { _, done in spoke = true; done() }
+        let store = AppStore(platform: platform)
+        store.send(.driveAnswered("Earlier reply.", details: false))
+
+        store.repeatLastAnswer()
+
+        XCTAssertFalse(spoke)
+    }
+
+    func testFailedSendDoesNotOverwriteSpeakingPhase() async {
+        var onHeard: (@MainActor (String, Bool) -> Void)?
+        var platform = Platform.inert
+        platform.speech.listen = { onHeard = $0 }
+        platform.speech.speak = { _, _ in }
+        let store = AppStore(platform: platform)
+        store.send(.agentsLoaded([AgentSummary(name: "support", state: .idle, lastMessage: nil, needsYou: false)]))
+
+        await store.startDrive("support")
+        // Unpaired store: sendMessage returns nil asynchronously.
+        onHeard?("check status", true)
+        XCTAssertEqual(store.state.drive.phase, .thinking)
+
+        // Move into speaking before the failed send Task finishes.
+        store.send(.driveAnswered("Update ready.", details: false))
+        XCTAssertEqual(store.state.drive.phase, .speaking)
+
+        for _ in 0..<5 { await Task.yield() }
+        XCTAssertEqual(store.state.drive.phase, .speaking)
+    }
 }

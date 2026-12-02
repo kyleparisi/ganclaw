@@ -42,7 +42,11 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
     private var task: SFSpeechRecognitionTask?
     private var silenceTimer: Timer?
     private var retryTimer: Timer?
+    private var speakingWatchdog: Timer?
     private var configObserver: NSObjectProtocol?
+    #if os(iOS)
+    private var interruptionObserver: NSObjectProtocol?
+    #endif
     private let sink = BufferSink()
     private var gate = SpeechGate()
     private var taskStarted = Date()
@@ -164,11 +168,13 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
             input.removeTap(onBus: 0)
             throw error
         }
+        if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: audio, queue: nil
         ) { @Sendable [weak self] _ in
             Task { @MainActor in self?.audioConfigurationChanged() }
         }
+        updateInterruptionObserver()
     }
 
     private func stopAudio() {
@@ -176,7 +182,54 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
         configObserver = nil
         if audio.isRunning { audio.stop() }
         audio.inputNode.removeTap(onBus: 0)
+        updateInterruptionObserver()
     }
+
+    /// Watches iOS audio-session interruptions (phone calls, Siri, navigation
+    /// prompts) while Drive Mode or TTS is active so an interrupted synthesizer
+    /// can never leave recognition permanently suspended.
+    private func updateInterruptionObserver() {
+        #if os(iOS)
+        let needed = onHeard != nil || gate.speaking || audio.isRunning
+        if needed, interruptionObserver == nil {
+            interruptionObserver = NotificationCenter.default.addObserver(
+                forName: AVAudioSession.interruptionNotification,
+                object: AVAudioSession.sharedInstance(),
+                queue: nil
+            ) { @Sendable [weak self] note in
+                let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                Task { @MainActor in self?.handleAudioInterruption(rawType: rawType) }
+            }
+        } else if !needed, let observer = interruptionObserver {
+            NotificationCenter.default.removeObserver(observer)
+            interruptionObserver = nil
+        }
+        #endif
+    }
+
+    #if os(iOS)
+    private func handleAudioInterruption(rawType: UInt?) {
+        guard let rawType, let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+        switch type {
+        case .began:
+            teardownTask()
+            if utterance != nil { stopSpeaking() }
+        case .ended:
+            guard onHeard != nil else { return }
+            if !audio.isRunning {
+                do { try startAudio() } catch {
+                    apply(gate.planStart(requestedDelay: 1, at: Date()))
+                    return
+                }
+            }
+            if task == nil {
+                apply(gate.planStart(requestedDelay: 0.5, at: Date()))
+            }
+        @unknown default:
+            break
+        }
+    }
+    #endif
 
     /// The input device changed (headphones, another app, speech output):
     /// the engine has stopped. Start it again with the new format.
@@ -339,6 +392,8 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
         speakingDone = done
         let id = ObjectIdentifier(u)
         utterance = id
+        updateInterruptionObserver()
+        armSpeakingWatchdog(id, after: 8)
         if audio.isRunning {
             synth.speak(u)
         } else {
@@ -350,7 +405,28 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
     private func speakPending(_ id: ObjectIdentifier) {
         guard utterance == id, let u = pending else { return } // stopped or replaced meanwhile
         pending = nil
+        armSpeakingWatchdog(id, after: 8)
         synth.speak(u)
+    }
+
+    /// Safeguard against AVSpeechSynthesizer silently dropping its completion
+    /// callback (e.g. after an OS audio interruption). Never cuts off active
+    /// speech: while the synthesizer is still speaking, it simply re-arms.
+    private func armSpeakingWatchdog(_ id: ObjectIdentifier, after delay: TimeInterval) {
+        speakingWatchdog?.invalidate()
+        speakingWatchdog = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { @Sendable [weak self] _ in
+            Task { @MainActor in self?.checkSpeakingWatchdog(id) }
+        }
+    }
+
+    private func checkSpeakingWatchdog(_ id: ObjectIdentifier) {
+        guard id == utterance else { return }
+        if pending != nil || (synth.isSpeaking && !synth.isPaused) {
+            armSpeakingWatchdog(id, after: 5)
+            return
+        }
+        if synth.isPaused || synth.isSpeaking { _ = synth.stopSpeaking(at: .immediate) }
+        finishedSpeaking(id, playedAudio: true)
     }
 
     /// Outside drive mode nothing has configured the audio session, and the
@@ -433,10 +509,13 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
     private func finishedSpeaking(_ id: ObjectIdentifier, playedAudio: Bool) {
         guard id == utterance else { return }
         utterance = nil
+        speakingWatchdog?.invalidate()
+        speakingWatchdog = nil
         let cooldown = playedAudio ? postSpeechCooldown() : 0
         let action = gate.finishSpeaking(at: Date(), cooldown: cooldown)
         apply(action)
         releaseOutput()
+        updateInterruptionObserver()
         let done = speakingDone
         speakingDone = nil
         done?()
