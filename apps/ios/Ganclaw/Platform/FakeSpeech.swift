@@ -16,6 +16,7 @@ final class FakeSpeech {
     private(set) var isSpeaking = false
     private var onHeard: ((String, Bool) -> Void)?
     private var speakingDone: (() -> Void)?
+    private var speakGeneration = 0
 
     var client: SpeechClient {
         SpeechClient(
@@ -27,10 +28,13 @@ final class FakeSpeech {
                 voicesUsed.append(preferences.voiceID)
                 isSpeaking = true
                 speakingDone = done
+                speakGeneration += 1
+                let gen = speakGeneration
                 // Finish "speaking" after a beat so tests can see the phase.
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 300_000_000)
-                    self?.finishSpeaking()
+                    guard let self, self.speakGeneration == gen else { return }
+                    self.finishSpeaking()
                 }
             },
             stopSpeaking: { [unowned self] in finishSpeaking() },
@@ -41,15 +45,16 @@ final class FakeSpeech {
         )
     }
 
-    /// Simulates the user speaking `text`.
+    /// Simulates the user speaking `text`. Ignored while speaking, matching
+    /// LiveSpeech's turn-taking so Drive Mode never hears its own TTS.
     func hear(_ text: String, final: Bool = true) {
-        guard listening, let onHeard else { return }
-        if isSpeaking, !text.isEmpty { finishSpeaking() } // barge-in
+        guard listening, !isSpeaking, let onHeard else { return }
         onHeard(text, final)
     }
 
-    private func finishSpeaking() {
+    func finishSpeaking() {
         guard isSpeaking else { return }
+        speakGeneration += 1
         isSpeaking = false
         let done = speakingDone
         speakingDone = nil

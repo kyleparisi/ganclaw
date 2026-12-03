@@ -372,15 +372,20 @@ final class AppStore {
 
     func startDrive(_ agent: String?) async {
         guard let agent = agent ?? state.sortedAgents.first?.name else { return }
+        platform.speech.stopSpeaking()
         send(.driveStart(agent))
         do {
             try await platform.speech.requestAccess()
-            try listen()
+            guard state.drive.active else { return }
+            if !state.drive.muted { try listen() }
             platform.device.setIdleTimerDisabled(true)
         } catch {
+            guard state.drive.active else { return }
             send(.driveError(describe(error)))
         }
-        Task { await loadThread(agent) }
+        if state.drive.active {
+            Task { await loadThread(agent) }
+        }
     }
 
     func exitDrive() {
@@ -401,9 +406,17 @@ final class AppStore {
     }
 
     func repeatLastAnswer() {
-        guard let a = state.drive.lastAnswer else { return }
+        guard state.drive.active, let a = state.drive.lastAnswer else { return }
         send(.drivePhase(.speaking))
         platform.speech.speak(a) { [weak self] in self?.spokeReply() }
+    }
+
+    func stopDriveSpeaking() {
+        announcements = []
+        platform.speech.stopSpeaking()
+        if state.drive.active, state.drive.phase == .speaking {
+            send(.drivePhase(.listening))
+        }
     }
 
     private func listen() throws {
@@ -412,17 +425,19 @@ final class AppStore {
 
     private func heard(_ text: String, final: Bool) {
         let d = state.drive
-        guard d.active, !d.muted, let agent = d.agent else { return }
+        guard d.active, !d.muted, d.phase != .speaking, !platform.speech.isSpeaking(), let agent = d.agent else { return }
         if !final {
+            if d.phase == .idle { send(.drivePhase(.listening)) }
             send(.driveHeard(text))
-            if d.phase == .speaking || d.phase == .idle { send(.drivePhase(.listening)); send(.driveHeard(text)) }
             return
         }
         let after = state.thread(agent).messages.last?.id ?? state.agent(agent)?.lastMessage?.id ?? 0
         send(.driveAsked(text, after: after))
         Task {
             if await sendMessage(agent, text: text, fileIDs: [], replyTo: nil, voice: d.shortAnswers, driveMode: true) == nil {
-                send(.drivePhase(.listening))
+                if state.drive.active, state.drive.phase == .thinking {
+                    send(.drivePhase(.listening))
+                }
             }
         }
     }

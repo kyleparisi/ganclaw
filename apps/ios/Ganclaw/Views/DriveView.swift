@@ -152,7 +152,11 @@ struct DriveView: View {
     private func controls(_ d: DriveState, compact: Bool) -> some View {
         let big: CGFloat = compact ? 104 : 128
         return HStack {
-            roundButton("Repeat", icon: "arrow.counterclockwise", id: "drive.repeat", enabled: d.lastAnswer != nil) { store.repeatLastAnswer() }
+            if d.phase == .speaking {
+                roundButton("Stop", icon: "stop.fill", id: "drive.stop") { store.stopDriveSpeaking() }
+            } else {
+                roundButton("Repeat", icon: "arrow.counterclockwise", id: "drive.repeat", enabled: d.lastAnswer != nil) { store.repeatLastAnswer() }
+            }
             Spacer()
             CButton("drive.mute") { store.setDriveMuted(!d.muted) } label: {
                 VStack(spacing: 6) {
@@ -183,7 +187,7 @@ struct DriveView: View {
             .foregroundStyle(enabled ? Theme.Drive.fg : Theme.Drive.muted)
         }
         .disabled(!enabled)
-        .accessibilityLabel(title == "Repeat" ? "Repeat last answer" : "Exit drive mode")
+        .accessibilityLabel(title == "Repeat" ? "Repeat last answer" : title == "Stop" ? "Stop speaking" : "Exit drive mode")
     }
 
     // Pausing only stops the mic: the agent still answers and is heard, so
@@ -202,13 +206,8 @@ struct DriveView: View {
     private func subtitle(_ d: DriveState) -> String {
         if d.muted { return "Mic paused · tap Resume to talk" }
         guard d.phase == .speaking else { return "Always listening · just talk" }
-        #if os(macOS)
-        // No echo cancellation on the Mac: the mic would hear the reply, so
-        // it waits for the agent to finish.
-        return "Your turn when it's done"
-        #else
-        return "Always listening · just talk to interrupt"
-        #endif
+        // Recognition pauses while TTS speaks so the mic doesn't hear replies.
+        return "Your turn when it's done · tap Stop to skip"
     }
 }
 
