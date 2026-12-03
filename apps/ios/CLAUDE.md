@@ -24,11 +24,11 @@ change UI.
 
 A separate macOS target in the same `project.yml`. It compiles `Ganclaw/Model`, `Net`, `Platform`
 (minus the UIKit composer) and the shared views (`MessageRow`,
-`MessageContent`, `FileView`, `JobViews`, `InboxView`'s rows, `DriveView`,
+`MessageContent`, `FileView`, `JobViews`, `InboxView`'s rows,
 `VoiceSettingsView`, `Overlays`), plus `GanclawMac/`: a `NavigationSplitView`
 window (agents sidebar + thread), an NSTextView composer (Return sends,
 ⇧Return adds a line, pasted images appear inline above the input box), a drag-and-drop attach sheet,
-a Settings window and an Agent menu (⌘1–9, ⇧⌘D drive, ⌘. stop).
+a light-theme desktop Voice Mode sheet (`MacDriveView`), a Settings window and an Agent menu (⌘1–9, ⇧⌘D drive, ⌘. stop).
 
 ```bash
 xcodebuild -project apps/ios/Ganclaw.xcodeproj -scheme GanclawMac -destination 'platform=macOS' build
