@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS app_messages (
 	job         TEXT NOT NULL DEFAULT '',
 	reply_to    INTEGER,
 	provider    TEXT NOT NULL DEFAULT '',
+	quiet       INTEGER NOT NULL DEFAULT 0,
 	created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
 	updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
@@ -99,8 +100,11 @@ type AppMessage struct {
 	Job      string    `json:"job,omitempty"`
 	ReplyTo  int64     `json:"reply_to,omitempty"`
 	Provider string    `json:"provider,omitempty"`
-	Created  time.Time `json:"created_at"`
-	Updated  time.Time `json:"updated_at"`
+	// Quiet marks informational timeline notices that appear in thread history
+	// without counting as unread, replacing inbox previews, or triggering push.
+	Quiet   bool      `json:"-"`
+	Created time.Time `json:"created_at"`
+	Updated time.Time `json:"updated_at"`
 }
 
 // BackgroundJob tags results of work handed off to its own session. Unlike
@@ -133,15 +137,44 @@ func (s *Store) initApp() error {
 	if _, err := s.db.Exec(appSchema); err != nil {
 		return err
 	}
+	if err := s.ensureAppColumn("app_messages", "quiet", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
 	if hadReads == 0 {
 		// Upgrading from before read state: history up to now counts as read,
 		// rather than every past message turning unread at once.
 		if _, err := s.db.Exec(`INSERT OR IGNORE INTO app_reads (thread, message_id)
-			SELECT thread, MAX(id) FROM app_messages WHERE thread NOT LIKE 'task:%' AND ` + conversation + ` GROUP BY thread`); err != nil {
+			SELECT thread, MAX(id) FROM app_messages WHERE thread NOT LIKE 'task:%' AND ` + conversation + ` AND quiet = 0 GROUP BY thread`); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *Store) ensureAppColumn(table, column, definition string) error {
+	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + definition)
+	return err
 }
 
 // HashToken is how device tokens are stored: a leaked database doesn't
@@ -241,10 +274,14 @@ func (s *Store) AddAppMessage(ctx context.Context, m AppMessage) (AppMessage, er
 	if m.ReplyTo != 0 {
 		replyTo = m.ReplyTo
 	}
+	quiet := 0
+	if m.Quiet {
+		quiet = 1
+	}
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO app_messages (thread, role, text, files, actions, status, job, reply_to, provider)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.Thread, m.Role, m.Text, files, actions, m.Status, m.Job, replyTo, m.Provider)
+		INSERT INTO app_messages (thread, role, text, files, actions, status, job, reply_to, provider, quiet)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.Thread, m.Role, m.Text, files, actions, m.Status, m.Job, replyTo, m.Provider, quiet)
 	if err != nil {
 		return m, err
 	}
@@ -316,11 +353,11 @@ func (s *Store) AppMessages(ctx context.Context, thread string, before int64, li
 	return msgs, nil
 }
 
-// LastAppMessages returns the newest message of every thread, keyed by
-// thread.
+// LastAppMessages returns the newest non-quiet message of every thread, keyed
+// by thread.
 func (s *Store) LastAppMessages(ctx context.Context) (map[string]AppMessage, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+msgCols+` FROM app_messages
-		WHERE id IN (SELECT MAX(id) FROM app_messages WHERE thread NOT LIKE 'task:%' AND `+conversation+` GROUP BY thread)`)
+		WHERE id IN (SELECT MAX(id) FROM app_messages WHERE thread NOT LIKE 'task:%' AND `+conversation+` AND quiet = 0 GROUP BY thread)`)
 	if err != nil {
 		return nil, err
 	}
@@ -369,7 +406,54 @@ func (s *Store) FailStreamingAppMessages(ctx context.Context) (int64, error) {
 	return res.RowsAffected()
 }
 
-const msgCols = `id, thread, role, text, files, actions, answer, status, job, COALESCE(reply_to, 0), provider, created_at, updated_at`
+// AddQuietAppNotice records an informational system notice in thread without
+// counting toward unread counts or inbox previews. If the thread's newest
+// conversation message is already the same quiet system notice, its timestamps
+// are refreshed in place instead of stacking duplicates.
+func (s *Store) AddQuietAppNotice(ctx context.Context, thread, text string) (AppMessage, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return AppMessage{}, err
+	}
+	defer tx.Rollback()
+
+	var latestID int64
+	var latestRole, latestText string
+	var latestQuiet int
+	err = tx.QueryRowContext(ctx, `SELECT id, role, text, quiet FROM app_messages
+		WHERE thread = ? AND `+conversation+` ORDER BY id DESC LIMIT 1`, thread).
+		Scan(&latestID, &latestRole, &latestText, &latestQuiet)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return AppMessage{}, err
+	}
+
+	var id int64
+	if err == nil && latestRole == RoleSystem && latestQuiet != 0 && latestText == text {
+		if _, err := tx.ExecContext(ctx, `UPDATE app_messages
+			SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+				updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+			WHERE id = ?`, latestID); err != nil {
+			return AppMessage{}, err
+		}
+		id = latestID
+	} else {
+		res, err := tx.ExecContext(ctx, `INSERT INTO app_messages (thread, role, text, status, quiet)
+			VALUES (?, ?, ?, ?, 1)`, thread, RoleSystem, text, StatusDone)
+		if err != nil {
+			return AppMessage{}, err
+		}
+		id, err = res.LastInsertId()
+		if err != nil {
+			return AppMessage{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return AppMessage{}, err
+	}
+	return s.AppMessage(ctx, id)
+}
+
+const msgCols = `id, thread, role, text, files, actions, answer, status, job, COALESCE(reply_to, 0), provider, quiet, created_at, updated_at`
 
 func scanMessages(rows *sql.Rows) ([]AppMessage, error) {
 	defer rows.Close()
@@ -377,9 +461,11 @@ func scanMessages(rows *sql.Rows) ([]AppMessage, error) {
 	for rows.Next() {
 		var m AppMessage
 		var files, actions, created, updated string
-		if err := rows.Scan(&m.ID, &m.Thread, &m.Role, &m.Text, &files, &actions, &m.Answer, &m.Status, &m.Job, &m.ReplyTo, &m.Provider, &created, &updated); err != nil {
+		var quiet int
+		if err := rows.Scan(&m.ID, &m.Thread, &m.Role, &m.Text, &files, &actions, &m.Answer, &m.Status, &m.Job, &m.ReplyTo, &m.Provider, &quiet, &created, &updated); err != nil {
 			return nil, err
 		}
+		m.Quiet = quiet != 0
 		if err := json.Unmarshal([]byte(files), &m.Files); err != nil {
 			return nil, fmt.Errorf("app message %d files: %w", m.ID, err)
 		}

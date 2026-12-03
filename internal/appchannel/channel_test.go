@@ -589,3 +589,172 @@ func TestStartRecoversInboxProblems(t *testing.T) {
 		}
 	})
 }
+
+func TestStartRecordsRestartNotices(t *testing.T) {
+	subject := (*Channel).Start
+
+	t.Run("Marks only configured agents with saved sessions", func(t *testing.T) {
+		ctx := context.Background()
+		db := store.NewTestStore(t)
+		_, err := db.AddAppMessage(ctx, store.AppMessage{Thread: "support", Role: store.RoleAgent, Text: "Ready"})
+		require.NoError(t, err)
+		require.NoError(t, db.SaveSessions(ctx, ChatKey("support"), provider.Sessions{"codex": "s-1"}))
+
+		_, err = db.AddAppMessage(ctx, store.AppMessage{Thread: "sales", Role: store.RoleAgent, Text: "Hi"})
+		require.NoError(t, err)
+		require.NoError(t, db.SaveSessions(ctx, ChatKey("retired"), provider.Sessions{"codex": "s-old"}))
+
+		ch := &Channel{
+			Agents: map[string]agent.Agent{
+				"support": {Name: "support", Workspace: t.TempDir()},
+				"sales":   {Name: "sales", Workspace: t.TempDir()},
+			},
+			Store:    db,
+			FilesDir: t.TempDir(),
+		}
+		require.NoError(t, subject(ch, ctx))
+
+		supportMsgs, err := db.AppMessages(ctx, "support", 0, 10)
+		require.NoError(t, err)
+		require.Len(t, supportMsgs, 2)
+		assert.Equal(t, store.RoleSystem, supportMsgs[1].Role)
+		assert.Equal(t, RestartNoticeText, supportMsgs[1].Text)
+		assert.True(t, supportMsgs[1].Quiet)
+
+		salesMsgs, err := db.AppMessages(ctx, "sales", 0, 10)
+		require.NoError(t, err)
+		require.Len(t, salesMsgs, 1, "agent without a saved session gets no restart notice")
+
+		retiredMsgs, err := db.AppMessages(ctx, "retired", 0, 10)
+		require.NoError(t, err)
+		assert.Empty(t, retiredMsgs, "unconfigured agent gets no restart notice")
+	})
+
+	t.Run("Consecutive restarts refresh the existing notice instead of stacking", func(t *testing.T) {
+		ctx := context.Background()
+		db := store.NewTestStore(t)
+		_, err := db.AddAppMessage(ctx, store.AppMessage{Thread: "support", Role: store.RoleAgent, Text: "Ready"})
+		require.NoError(t, err)
+		require.NoError(t, db.SaveSessions(ctx, ChatKey("support"), provider.Sessions{"codex": "s-1"}))
+
+		ch := &Channel{
+			Agents:   map[string]agent.Agent{"support": {Name: "support", Workspace: t.TempDir()}},
+			Store:    db,
+			FilesDir: t.TempDir(),
+		}
+		require.NoError(t, subject(ch, ctx))
+		require.NoError(t, subject(ch, ctx))
+
+		supportMsgs, err := db.AppMessages(ctx, "support", 0, 10)
+		require.NoError(t, err)
+		require.Len(t, supportMsgs, 2)
+		assert.Equal(t, RestartNoticeText, supportMsgs[1].Text)
+	})
+
+	t.Run("Preserves inbox preview, unread count, and needs-you state", func(t *testing.T) {
+		ctx := context.Background()
+		db := store.NewTestStore(t)
+		supportMsg, err := db.AddAppMessage(ctx, store.AppMessage{
+			Thread:  "support",
+			Role:    store.RoleAgent,
+			Text:    "Ready to deploy?",
+			Actions: []string{"Yes", "No"},
+		})
+		require.NoError(t, err)
+		require.NoError(t, db.MarkAppRead(ctx, "support", supportMsg.ID))
+		require.NoError(t, db.SaveSessions(ctx, ChatKey("support"), provider.Sessions{"codex": "s-1"}))
+		require.NoError(t, db.AddAppDevice(ctx, "d1", "phone", "token"))
+
+		ch := &Channel{
+			Agents:   map[string]agent.Agent{"support": {Name: "support", Workspace: t.TempDir()}},
+			Store:    db,
+			FilesDir: t.TempDir(),
+		}
+		require.NoError(t, subject(ch, ctx))
+
+		srv := httptest.NewServer(ch.Handler("test"))
+		defer srv.Close()
+		req, err := http.NewRequest("GET", srv.URL+"/app/v1/agents", nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer token")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var inbox struct {
+			Agents []AgentSummary `json:"agents"`
+		}
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&inbox))
+		require.Len(t, inbox.Agents, 1)
+		require.NotNil(t, inbox.Agents[0].Last)
+		assert.Equal(t, supportMsg.ID, inbox.Agents[0].Last.ID)
+		assert.Zero(t, inbox.Agents[0].UnreadCount)
+		assert.True(t, inbox.Agents[0].NeedsYou)
+	})
+
+	t.Run("Skips threads whose sessions were cleared with /new", func(t *testing.T) {
+		ctx := context.Background()
+		db := store.NewTestStore(t)
+		require.NoError(t, db.SaveSessions(ctx, ChatKey("support"), provider.Sessions{"codex": "s-1"}))
+		require.NoError(t, db.ResetSessions(ctx, ChatKey("support")))
+		_, err := db.AddAppMessage(ctx, store.AppMessage{Thread: "support", Role: store.RoleSystem, Text: "Started a new conversation."})
+		require.NoError(t, err)
+
+		ch := &Channel{
+			Agents:   map[string]agent.Agent{"support": {Name: "support", Workspace: t.TempDir()}},
+			Store:    db,
+			FilesDir: t.TempDir(),
+		}
+		require.NoError(t, subject(ch, ctx))
+
+		supportMsgs, err := db.AppMessages(ctx, "support", 0, 10)
+		require.NoError(t, err)
+		require.Len(t, supportMsgs, 1)
+		assert.Equal(t, "Started a new conversation.", supportMsgs[0].Text)
+	})
+}
+
+func TestQuietPostMessage(t *testing.T) {
+	subject := (*Channel).PostMessage
+
+	t.Run("Publishes the message without a read event or push notification", func(t *testing.T) {
+		h := newHarness(t, func(provider.Request) string { return "ok" })
+		ctx := context.Background()
+		pushed := make(chan store.AppMessage, 1)
+		h.ch.Push = func(_ context.Context, _ store.AppPush, m store.AppMessage) (bool, error) {
+			pushed <- m
+			return false, nil
+		}
+		require.NoError(t, h.ch.Store.AddAppDevice(ctx, "d1", "phone", "token"))
+		require.NoError(t, h.ch.Store.SetAppPush(ctx, "d1", "apns", "1"))
+		sub := h.ch.hub.subscribe()
+		defer h.ch.hub.unsubscribe(sub)
+
+		m, err := subject(h.ch, ctx, store.AppMessage{
+			Thread: "infra",
+			Role:   store.RoleAgent,
+			Text:   "Quiet notice",
+			Quiet:  true,
+		})
+		require.NoError(t, err)
+
+		select {
+		case e := <-sub.ch:
+			assert.Equal(t, "message", e.Type)
+			require.NotNil(t, e.Message)
+			assert.Equal(t, m.ID, e.Message.ID)
+		default:
+			t.Fatal("missing message event")
+		}
+		select {
+		case e := <-sub.ch:
+			t.Fatalf("unexpected follow-up event: %s", e.Type)
+		default:
+		}
+		select {
+		case got := <-pushed:
+			t.Fatalf("quiet message sent push: %q", got.Text)
+		case <-time.After(100 * time.Millisecond):
+		}
+	})
+}

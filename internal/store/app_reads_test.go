@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -142,5 +144,143 @@ func TestScheduledJobSeparation(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, msgs, 2)
 		assert.Equal(t, background.ID, msgs[1].ID)
+	})
+}
+
+func TestQuietAppNotices(t *testing.T) {
+	subject := (*Store).AddQuietAppNotice
+
+	t.Run("Appears in thread history without changing unread counts or inbox previews", func(t *testing.T) {
+		s := NewTestStore(t)
+		ctx := context.Background()
+		supportMsg, err := s.AddAppMessage(ctx, AppMessage{
+			Thread:  "support",
+			Role:    RoleAgent,
+			Text:    "Ship it?",
+			Actions: []string{"Yes", "No"},
+		})
+		require.NoError(t, err)
+		require.NoError(t, s.MarkAppRead(ctx, "support", supportMsg.ID))
+		salesMsg, err := s.AddAppMessage(ctx, AppMessage{
+			Thread: "sales",
+			Role:   RoleAgent,
+			Text:   "Follow-up ready",
+		})
+		require.NoError(t, err)
+
+		supportNotice, err := subject(s, ctx, "support", "ganclaw restarted")
+		require.NoError(t, err)
+		salesNotice, err := subject(s, ctx, "sales", "ganclaw restarted")
+		require.NoError(t, err)
+		assert.Equal(t, RoleSystem, supportNotice.Role)
+		assert.Equal(t, StatusDone, supportNotice.Status)
+		assert.True(t, supportNotice.Quiet)
+
+		msgs, err := s.AppMessages(ctx, "support", 0, 10)
+		require.NoError(t, err)
+		require.Len(t, msgs, 2)
+		assert.Equal(t, supportNotice.ID, msgs[1].ID)
+		assert.Equal(t, "ganclaw restarted", msgs[1].Text)
+
+		last, err := s.LastAppMessages(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, supportMsg.ID, last["support"].ID)
+		assert.Equal(t, []string{"Yes", "No"}, last["support"].Actions)
+		assert.Equal(t, salesMsg.ID, last["sales"].ID)
+
+		reads, err := s.AppReadStates(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, supportMsg.ID, reads["support"].LastReadID)
+		assert.Zero(t, reads["support"].UnreadCount)
+		assert.Zero(t, reads["sales"].LastReadID)
+		assert.Equal(t, 1, reads["sales"].UnreadCount)
+
+		require.NoError(t, s.MarkAppRead(ctx, "support", supportNotice.ID))
+		require.NoError(t, s.MarkAppRead(ctx, "sales", salesNotice.ID))
+		reads, err = s.AppReadStates(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, supportNotice.ID, reads["support"].LastReadID)
+		assert.Zero(t, reads["support"].UnreadCount)
+		assert.Equal(t, salesNotice.ID, reads["sales"].LastReadID)
+		assert.Zero(t, reads["sales"].UnreadCount)
+	})
+
+	t.Run("Consecutive identical notices refresh in place instead of stacking", func(t *testing.T) {
+		s := NewTestStore(t)
+		ctx := context.Background()
+		_, err := s.AddAppMessage(ctx, AppMessage{Thread: "support", Role: RoleAgent, Text: "Hello"})
+		require.NoError(t, err)
+
+		first, err := subject(s, ctx, "support", "ganclaw restarted")
+		require.NoError(t, err)
+		_, err = s.db.ExecContext(ctx, `UPDATE app_messages SET created_at = '2020-01-01T00:00:00.000Z', updated_at = '2020-01-01T00:00:00.000Z' WHERE id = ?`, first.ID)
+		require.NoError(t, err)
+		// Scheduled job records live outside conversation history and must not cause duplicate notices.
+		_, err = s.AddAppMessage(ctx, AppMessage{Thread: "support", Role: RoleAgent, Job: "daily", Text: "OK"})
+		require.NoError(t, err)
+
+		refreshed, err := subject(s, ctx, "support", "ganclaw restarted")
+		require.NoError(t, err)
+		assert.Equal(t, first.ID, refreshed.ID)
+		assert.True(t, refreshed.Created.After(time.Date(2020, 1, 2, 0, 0, 0, 0, time.UTC)))
+		assert.True(t, refreshed.Updated.After(time.Date(2020, 1, 2, 0, 0, 0, 0, time.UTC)))
+
+		msgs, err := s.AppMessages(ctx, "support", 0, 10)
+		require.NoError(t, err)
+		require.Len(t, msgs, 2)
+
+		_, err = s.AddAppMessage(ctx, AppMessage{Thread: "support", Role: RoleUser, Text: "Still there?"})
+		require.NoError(t, err)
+		second, err := subject(s, ctx, "support", "ganclaw restarted")
+		require.NoError(t, err)
+		assert.Greater(t, second.ID, first.ID)
+
+		msgs, err = s.AppMessages(ctx, "support", 0, 10)
+		require.NoError(t, err)
+		require.Len(t, msgs, 4)
+		assert.Equal(t, second.ID, msgs[3].ID)
+	})
+
+	t.Run("Upgrading a database without the quiet column adds it with default false", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "legacy.db")
+		rawDB, err := sql.Open("sqlite", "file:"+path)
+		require.NoError(t, err)
+		_, err = rawDB.Exec(`CREATE TABLE app_messages (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			thread TEXT NOT NULL,
+			role TEXT NOT NULL,
+			text TEXT NOT NULL DEFAULT '',
+			files TEXT NOT NULL DEFAULT '[]',
+			actions TEXT NOT NULL DEFAULT '[]',
+			answer TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'done',
+			job TEXT NOT NULL DEFAULT '',
+			reply_to INTEGER,
+			provider TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+			updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+		);
+		INSERT INTO app_messages (thread, role, text) VALUES ('support', 'agent', 'Before upgrade');`)
+		require.NoError(t, err)
+		require.NoError(t, rawDB.Close())
+
+		s, err := Open(path)
+		require.NoError(t, err)
+		defer s.Close()
+
+		ctx := context.Background()
+		msgs, err := s.AppMessages(ctx, "support", 0, 10)
+		require.NoError(t, err)
+		require.Len(t, msgs, 1)
+		assert.Equal(t, "Before upgrade", msgs[0].Text)
+		assert.False(t, msgs[0].Quiet)
+
+		notice, err := subject(s, ctx, "support", "ganclaw restarted")
+		require.NoError(t, err)
+		assert.True(t, notice.Quiet)
+
+		last, err := s.LastAppMessages(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, msgs[0].ID, last["support"].ID)
 	})
 }

@@ -33,6 +33,10 @@ import (
 // MaxFileSize caps uploads and files agents send to the app.
 const MaxFileSize = 50 << 20
 
+// RestartNoticeText is inserted into app threads with a saved provider session
+// when ganclaw starts, so users know an existing session may need /new.
+const RestartNoticeText = "ganclaw restarted — sessions may be broken. Use /new if this chat seems stuck."
+
 // Channel serves the app API and delivers agent replies into app threads.
 type Channel struct {
 	// Push is nil unless APNs is configured. Delivery failures never fail a reply.
@@ -95,8 +99,9 @@ func (c *Channel) setup() {
 	})
 }
 
-// Start marks replies a previous run left streaming as interrupted. Call it
-// once before serving.
+// Start marks replies a previous run left streaming as interrupted, records
+// restart notices in threads with saved sessions, and restores queued inbox
+// inputs. Call it once before serving.
 func (c *Channel) Start(ctx context.Context) error {
 	c.setup()
 	n, err := c.Store.FailStreamingAppMessages(ctx)
@@ -106,6 +111,7 @@ func (c *Channel) Start(ctx context.Context) error {
 	if n > 0 {
 		c.log.Info("marked interrupted replies", "count", n)
 	}
+	c.recordRestartNotices(ctx)
 	if err := os.MkdirAll(c.FilesDir, 0o700); err != nil {
 		return err
 	}
@@ -118,6 +124,28 @@ func (c *Channel) Start(ctx context.Context) error {
 	c.restoreInbox(ctx, entries)
 
 	return nil
+}
+
+func (c *Channel) recordRestartNotices(ctx context.Context) {
+	var count int
+	for _, name := range c.agentNames() {
+		sessions, err := c.Store.Sessions(ctx, ChatKey(name))
+		if err != nil {
+			c.log.Warn("check sessions for restart notice", "agent", name, "err", err)
+			continue
+		}
+		if len(sessions) == 0 {
+			continue
+		}
+		if _, err := c.Store.AddQuietAppNotice(ctx, name, RestartNoticeText); err != nil {
+			c.log.Warn("record restart notice", "agent", name, "err", err)
+			continue
+		}
+		count++
+	}
+	if count > 0 {
+		c.log.Info("recorded restart notices", "threads", count)
+	}
 }
 
 // restoreInbox retries full queues without discarding the durable entries.
@@ -197,7 +225,7 @@ func (c *Channel) publishMessage(m store.AppMessage) {
 		return
 	}
 	c.hub.publish(Event{Type: "message", Message: &m})
-	if m.Role != store.RoleUser && m.Status != store.StatusStreaming {
+	if m.Role != store.RoleUser && m.Status != store.StatusStreaming && !m.Quiet {
 		c.publishRead(m.Thread)
 	}
 }
@@ -254,7 +282,7 @@ func (c *Channel) PostMessage(ctx context.Context, m store.AppMessage) (store.Ap
 		return m, err
 	}
 	c.publishMessage(m)
-	if m.Role == store.RoleAgent && m.Status != store.StatusStreaming {
+	if m.Role == store.RoleAgent && m.Status != store.StatusStreaming && !m.Quiet {
 		c.notify(m)
 	}
 	return m, nil
