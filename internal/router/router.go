@@ -30,6 +30,12 @@ type Message struct {
 	RunLabel string
 	// Provider, if non-empty, pins this turn to that configured provider with no fallback.
 	Provider string
+	// PreferProvider, if non-empty (and Provider is empty), tries this
+	// configured provider first while keeping fallback enabled.
+	PreferProvider string
+	// Settings overrides any non-zero per-provider fields from the agent's
+	// configured Settings for this turn only.
+	Settings provider.Settings
 	// ReadOnly forces read-only / plan mode and disables MCP servers where supported.
 	ReadOnly bool
 	// Instructions, if non-empty, replaces the agent's workspace instruction files for this turn.
@@ -226,7 +232,7 @@ func (r *Router) worker(key string, q chan Message) {
 			if batchable(m) {
 				for len(q) > 0 {
 					next := <-q
-					if !batchable(next) || next.Agent != m.Agent {
+					if !batchable(next) || !sameBatchSettings(m, next) {
 						// Keep the barrier and following messages in order.
 						r.processBatch(batch)
 						batch = []Message{next}
@@ -261,6 +267,12 @@ func (r *Router) worker(key string, q chan Message) {
 // batchable excludes callers with individual cancellation or task outcomes.
 func batchable(m Message) bool {
 	return m.Batch && m.Ctx == nil && m.TaskID == "" && m.Provider == "" && !m.ReadOnly && m.Instructions == "" && (m.Fetch != nil || command(m.Text) == "")
+}
+
+// sameBatchSettings reports whether two queued messages share the same routing
+// overrides and may share a turn. Relies on provider.Settings staying comparable.
+func sameBatchSettings(a, b Message) bool {
+	return a.Agent == b.Agent && a.PreferProvider == b.PreferProvider && a.Settings == b.Settings
 }
 
 // processBatch delivers queued chat messages together while preserving each
@@ -519,7 +531,7 @@ func (r *Router) process(m Message) {
 		instructions += "\n\n"
 	}
 	instructions += turnBudgetInstructions(r.cfg.TurnTimeout, m.ReadOnly)
-	settings := a.Settings
+	settings := a.Settings.WithOverrides(m.Settings)
 	if m.ReadOnly {
 		settings.CodexSandbox = "read-only"
 		settings.PermissionMode = "plan"
@@ -528,12 +540,13 @@ func (r *Router) process(m Message) {
 	}
 
 	req := provider.Request{
-		Cwd:          a.Workspace,
-		Instructions: instructions,
-		Prompt:       BuildPrompt(m.Text, atts),
-		Attachments:  atts,
-		Settings:     settings,
-		Provider:     m.Provider,
+		Cwd:            a.Workspace,
+		Instructions:   instructions,
+		Prompt:         BuildPrompt(m.Text, atts),
+		Attachments:    atts,
+		Settings:       settings,
+		Provider:       m.Provider,
+		PreferProvider: m.PreferProvider,
 	}
 	if m.TaskID != "" || m.runID != "" {
 		req.OnProgress = progressWriter(func(activity string) {

@@ -58,6 +58,7 @@ type userInput struct {
 type turnStartParams struct {
 	ThreadID string      `json:"threadId"`
 	Input    []userInput `json:"input"`
+	Model    string      `json:"model,omitempty"`
 }
 
 type turnInterruptParams struct {

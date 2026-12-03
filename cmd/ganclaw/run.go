@@ -135,14 +135,7 @@ func cmdServe(ctx context.Context, args []string) (result error) {
 		if fi, err := os.Stat(a.Workspace); err != nil || !fi.IsDir() {
 			return fmt.Errorf("agent %q: workspace %s is not a directory", a.Name, a.Workspace)
 		}
-		agents[a.Name] = agent.Agent{
-			Name: a.Name, Workspace: a.Workspace, InstructionFiles: a.InstructionFiles,
-			Appendix: appendix,
-			Settings: provider.Settings{
-				CodexModel: a.CodexModel, CodexSandbox: a.Sandbox,
-				AntigravityModel: a.AntigravityModel, AntigravityMode: a.AntigravityMode, ClaudeModel: a.ClaudeModel, PermissionMode: a.PermissionMode,
-			},
-		}
+		agents[a.Name] = buildAgent(a, cfg.App.Drive, appendix)
 	}
 
 	var transcriber func(context.Context, string) (string, error)
@@ -408,6 +401,44 @@ func buildChain(ctx context.Context, cfg *config.Config, log *slog.Logger) (*pro
 		}
 	}
 	return chain, closeAll, nil
+}
+
+func buildAgent(a config.Agent, drive config.DriveMode, appendix string) agent.Agent {
+	return agent.Agent{
+		Name:             a.Name,
+		Workspace:        a.Workspace,
+		InstructionFiles: a.InstructionFiles,
+		Appendix:         appendix,
+		Settings: provider.Settings{
+			CodexModel:       a.CodexModel,
+			CodexSandbox:     a.Sandbox,
+			AntigravityModel: a.AntigravityModel,
+			AntigravityMode:  a.AntigravityMode,
+			ClaudeModel:      a.ClaudeModel,
+			PermissionMode:   a.PermissionMode,
+		},
+		Drive: agentDriveSettings(drive, a),
+	}
+}
+
+func agentDriveSettings(global config.DriveMode, a config.Agent) agent.DriveSettings {
+	return agent.DriveSettings{
+		Provider: firstNonEmpty(a.DriveProvider, global.Provider),
+		Settings: provider.Settings{
+			CodexModel:       firstNonEmpty(a.DriveCodexModel, global.CodexModel),
+			ClaudeModel:      firstNonEmpty(a.DriveClaudeModel, global.ClaudeModel),
+			AntigravityModel: firstNonEmpty(a.DriveAntigravityModel, global.AntigravityModel),
+		},
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func isGanclawVar(k string) bool { return strings.HasPrefix(k, "GANCLAW_") }

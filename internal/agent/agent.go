@@ -12,12 +12,21 @@ import (
 	"github.com/kyleparisi/ganclaw/internal/provider"
 )
 
+// DriveSettings are optional provider and model overrides used only for
+// conversational drive-mode turns in the native app.
+type DriveSettings struct {
+	Provider string
+	Settings provider.Settings
+}
+
 type Agent struct {
 	Name             string
 	Workspace        string
 	InstructionFiles []string
 	// Settings are per-agent provider options.
 	Settings provider.Settings
+	// Drive are optional drive-mode overrides layered over Settings.
+	Drive DriveSettings
 	// Appendix is added after the instruction files (e.g. a description
 	// of the tool servers ganclaw provides).
 	Appendix string

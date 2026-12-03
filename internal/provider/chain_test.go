@@ -187,6 +187,129 @@ func TestChainRun(t *testing.T) {
 		assert.True(t, subject.Has("codex"))
 		assert.False(t, subject.Has("missing"))
 	})
+
+	t.Run("Preferred provider runs first and falls back when unavailable", func(t *testing.T) {
+		var order []string
+		subject := &Chain{Providers: []Provider{
+			&Funcs{ProviderName: "codex", RunFunc: func(ctx context.Context, req Request) (Result, error) {
+				order = append(order, "codex:"+req.Settings.CodexModel)
+				return Result{Session: "c-1", Text: "from codex"}, nil
+			}},
+			&Funcs{ProviderName: "claude", RunFunc: func(ctx context.Context, req Request) (Result, error) {
+				order = append(order, "claude:"+req.Settings.ClaudeModel)
+				if req.Prompt == "fallback" {
+					return Result{}, errors.Join(ErrUnavailable, errors.New("rate limited"))
+				}
+				return Result{Session: "k-1", Text: "from claude"}, nil
+			}},
+		}}
+
+		used, res, err := subject.Run(context.Background(), Sessions{}, Request{
+			PreferProvider: "claude",
+			Prompt:         "fast",
+			Settings:       Settings{ClaudeModel: "haiku", CodexModel: "gpt-5.4-mini"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "claude", used)
+		assert.Equal(t, "from claude", res.Text)
+		assert.Equal(t, []string{"claude:haiku"}, order)
+
+		order = nil
+		used, res, err = subject.Run(context.Background(), Sessions{}, Request{
+			PreferProvider: "claude",
+			Prompt:         "fallback",
+			Settings:       Settings{ClaudeModel: "haiku", CodexModel: "gpt-5.4-mini"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "codex", used)
+		assert.Equal(t, "from codex", res.Text)
+		assert.Equal(t, []string{"claude:haiku", "codex:gpt-5.4-mini"}, order)
+
+		// While claude is cooling down, the next preferred request goes straight to codex.
+		order = nil
+		used, _, err = subject.Run(context.Background(), Sessions{}, Request{
+			PreferProvider: "claude",
+			Prompt:         "fast",
+			Settings:       Settings{ClaudeModel: "haiku", CodexModel: "gpt-5.4-mini"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "codex", used)
+		assert.Equal(t, []string{"codex:gpt-5.4-mini"}, order)
+	})
+
+	t.Run("Unknown preferred provider falls back to default order", func(t *testing.T) {
+		var logs bytes.Buffer
+		subject := &Chain{
+			Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+			Providers: []Provider{
+				&Funcs{ProviderName: "codex", RunFunc: func(ctx context.Context, req Request) (Result, error) {
+					return Result{Text: "codex"}, nil
+				}},
+				&Funcs{ProviderName: "claude", RunFunc: func(ctx context.Context, req Request) (Result, error) {
+					t.Fatal("claude should not run when codex succeeds")
+					return Result{}, nil
+				}},
+			},
+		}
+
+		used, res, err := subject.Run(context.Background(), Sessions{}, Request{PreferProvider: "missing", Prompt: "hi"})
+		require.NoError(t, err)
+		assert.Equal(t, "codex", used)
+		assert.Equal(t, "codex", res.Text)
+		assert.Contains(t, logs.String(), "preferred provider is not configured")
+	})
+
+	t.Run("Pinned Provider takes precedence over PreferProvider", func(t *testing.T) {
+		subject := &Chain{Providers: []Provider{
+			&Funcs{ProviderName: "codex", RunFunc: func(ctx context.Context, req Request) (Result, error) {
+				return Result{Text: "codex"}, nil
+			}},
+			&Funcs{ProviderName: "claude", RunFunc: func(ctx context.Context, req Request) (Result, error) {
+				t.Fatal("claude must not run when codex is pinned")
+				return Result{}, nil
+			}},
+		}}
+
+		used, res, err := subject.Run(context.Background(), Sessions{}, Request{Provider: "codex", PreferProvider: "claude", Prompt: "hi"})
+		require.NoError(t, err)
+		assert.Equal(t, "codex", used)
+		assert.Equal(t, "codex", res.Text)
+	})
+}
+
+func TestSettingsWithOverrides(t *testing.T) {
+	subject := Settings.WithOverrides
+
+	t.Run("Applies non-zero overrides while keeping base fields", func(t *testing.T) {
+		base := Settings{
+			CodexModel:       "gpt-5.4",
+			CodexSandbox:     "workspace-write",
+			AntigravityModel: "gemini-pro",
+			AntigravityMode:  "auto",
+			ClaudeModel:      "opus",
+			PermissionMode:   "acceptEdits",
+		}
+
+		got := subject(base, Settings{
+			CodexModel:  "gpt-5.4-mini",
+			ClaudeModel: "haiku",
+		})
+
+		assert.Equal(t, Settings{
+			CodexModel:       "gpt-5.4-mini",
+			CodexSandbox:     "workspace-write",
+			AntigravityModel: "gemini-pro",
+			AntigravityMode:  "auto",
+			ClaudeModel:      "haiku",
+			PermissionMode:   "acceptEdits",
+		}, got)
+	})
+
+	t.Run("Zero overrides leave base settings unchanged", func(t *testing.T) {
+		base := Settings{CodexModel: "gpt-5.4", ClaudeModel: "opus", PermissionMode: "acceptEdits"}
+
+		assert.Equal(t, base, subject(base, Settings{}))
+	})
 }
 
 // limitErr is an unavailable error that knows when it clears.

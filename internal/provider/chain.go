@@ -97,10 +97,18 @@ func (c *Chain) Run(ctx context.Context, sessions Sessions, req Request) (string
 		}
 		readyCount = 1
 	} else {
+		providers := c.Providers
+		if req.PreferProvider != "" {
+			if preferred := moveToFront(c.Providers, req.PreferProvider); preferred != nil {
+				providers = preferred
+			} else {
+				log.Warn("preferred provider is not configured, using default order", "provider", req.PreferProvider)
+			}
+		}
 		// Providers still cooling down go to the back of the line: they are
 		// only tried if everything else fails too.
 		var ready, cooling []Provider
-		for _, p := range c.Providers {
+		for _, p := range providers {
 			if c.coolingDown(ctx, p) {
 				cooling = append(cooling, p)
 			} else {
@@ -230,6 +238,27 @@ func (c *Chain) clearCooldown(name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.cooldown, name)
+}
+
+func moveToFront(providers []Provider, name string) []Provider {
+	idx := -1
+	for i, p := range providers {
+		if p.Name() == name {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil
+	}
+	if idx == 0 {
+		return providers
+	}
+	out := make([]Provider, 0, len(providers))
+	out = append(out, providers[idx])
+	out = append(out, providers[:idx]...)
+	out = append(out, providers[idx+1:]...)
+	return out
 }
 
 func names(ps []Provider) []string {

@@ -540,7 +540,7 @@ func TestStartRestoresPendingInbox(t *testing.T) {
 	subject := (*Channel).Start
 	ctx := context.Background()
 	db := store.NewTestStore(t)
-	message, err := db.AddAppInboxMessage(ctx, store.AppMessage{Thread: "support", Role: store.RoleUser, Text: "hello"}, "the full prompt", nil)
+	message, err := db.AddAppInboxMessage(ctx, store.AppMessage{Thread: "support", Role: store.RoleUser, Text: "hello"}, "the full prompt", nil, false)
 	require.NoError(t, err)
 	var submitted []router.Message
 	ch := &Channel{Store: db, FilesDir: t.TempDir(), Submit: func(m router.Message) bool {
@@ -552,6 +552,8 @@ func TestStartRestoresPendingInbox(t *testing.T) {
 	assert.Equal(t, "the full prompt", submitted[0].Text)
 	assert.Equal(t, []int64{message.ID}, submitted[0].AppInboxIDs)
 	assert.True(t, submitted[0].Batch)
+	assert.Empty(t, submitted[0].PreferProvider)
+	assert.Zero(t, submitted[0].Settings)
 }
 
 func TestStartRecoversInboxProblems(t *testing.T) {
@@ -559,7 +561,7 @@ func TestStartRecoversInboxProblems(t *testing.T) {
 	t.Run("A missing attachment does not prevent startup", func(t *testing.T) {
 		ctx := context.Background()
 		db := store.NewTestStore(t)
-		_, err := db.AddAppInboxMessage(ctx, store.AppMessage{Thread: "support", Role: store.RoleUser, Text: "hello"}, "hello", []string{"missing"})
+		_, err := db.AddAppInboxMessage(ctx, store.AppMessage{Thread: "support", Role: store.RoleUser, Text: "hello"}, "hello", []string{"missing"}, false)
 		require.NoError(t, err)
 		var submitted router.Message
 		ch := &Channel{Store: db, FilesDir: t.TempDir(), Submit: func(m router.Message) bool { submitted = m; return true }}
@@ -570,7 +572,7 @@ func TestStartRecoversInboxProblems(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		db := store.NewTestStore(t)
-		_, err := db.AddAppInboxMessage(ctx, store.AppMessage{Thread: "support", Role: store.RoleUser, Text: "hello"}, "hello", nil)
+		_, err := db.AddAppInboxMessage(ctx, store.AppMessage{Thread: "support", Role: store.RoleUser, Text: "hello"}, "hello", nil, false)
 		require.NoError(t, err)
 		accepted := make(chan struct{})
 		var calls atomic.Int32
@@ -587,6 +589,151 @@ func TestStartRecoversInboxProblems(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("message was not retried")
 		}
+	})
+	t.Run("Restored drive-mode messages retain drive overrides", func(t *testing.T) {
+		ctx := context.Background()
+		db := store.NewTestStore(t)
+		_, err := db.AddAppInboxMessage(ctx, store.AppMessage{Thread: "support", Role: store.RoleUser, Text: "driving"}, "drive prompt", nil, true)
+		require.NoError(t, err)
+		var submitted router.Message
+		ch := &Channel{
+			Agents: map[string]agent.Agent{
+				"support": {
+					Name: "support",
+					Drive: agent.DriveSettings{
+						Provider: "claude",
+						Settings: provider.Settings{ClaudeModel: "haiku", CodexModel: "gpt-5.4-mini"},
+					},
+				},
+			},
+			Store:    db,
+			FilesDir: t.TempDir(),
+			Submit:   func(m router.Message) bool { submitted = m; return true },
+		}
+		require.NoError(t, subject(ch, ctx))
+		assert.Equal(t, "claude", submitted.PreferProvider)
+		assert.Equal(t, provider.Settings{ClaudeModel: "haiku", CodexModel: "gpt-5.4-mini"}, submitted.Settings)
+	})
+	t.Run("Restored drive-mode message for a removed agent leaves overrides empty", func(t *testing.T) {
+		ctx := context.Background()
+		db := store.NewTestStore(t)
+		_, err := db.AddAppInboxMessage(ctx, store.AppMessage{Thread: "retired", Role: store.RoleUser, Text: "driving"}, "drive prompt", nil, true)
+		require.NoError(t, err)
+		var submitted router.Message
+		ch := &Channel{
+			Agents:   map[string]agent.Agent{"support": {Name: "support"}},
+			Store:    db,
+			FilesDir: t.TempDir(),
+			Submit:   func(m router.Message) bool { submitted = m; return true },
+		}
+		require.NoError(t, subject(ch, ctx))
+		assert.Empty(t, submitted.PreferProvider)
+		assert.Zero(t, submitted.Settings)
+	})
+}
+
+func TestDriveModeModelOverrides(t *testing.T) {
+	newDriveHarness := func(t *testing.T) *harness {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		st := store.NewTestStore(t)
+		agents := map[string]agent.Agent{
+			"support": {
+				Name:      "support",
+				Workspace: t.TempDir(),
+				Settings: provider.Settings{
+					CodexModel:     "gpt-5.4",
+					CodexSandbox:   "workspace-write",
+					ClaudeModel:    "opus",
+					PermissionMode: "acceptEdits",
+				},
+				Drive: agent.DriveSettings{
+					Provider: "claude",
+					Settings: provider.Settings{
+						ClaudeModel: "haiku",
+						CodexModel:  "gpt-5.4-mini",
+					},
+				},
+			},
+		}
+		fr := &fakeRun{reply: func(provider.Request) string { return "ok" }}
+		r := router.New(ctx, router.Config{Agents: agents, Store: st, Run: fr.run, TypingInterval: 10 * time.Millisecond})
+		ch := &Channel{Agents: agents, Store: st, Submit: r.Submit, FilesDir: t.TempDir(), StreamInterval: time.Nanosecond}
+		require.NoError(t, ch.Start(ctx))
+		srv := httptest.NewServer(ch.Handler("test"))
+		t.Cleanup(func() {
+			srv.Close()
+			cancel()
+			r.Wait()
+		})
+		h := &harness{t: t, ch: ch, run: fr, srv: srv}
+		h.pair()
+		return h
+	}
+
+	subject := newDriveHarness
+
+	t.Run("drive_mode request applies preferred provider and drive models", func(t *testing.T) {
+		h := subject(t)
+		require.Equal(t, http.StatusOK, h.do("POST", "/app/v1/threads/support/messages", map[string]any{"text": "Status?", "drive_mode": true}, nil))
+		h.waitDone("support", 2)
+
+		reqs := h.run.requests()
+		require.Len(t, reqs, 1)
+		assert.Equal(t, "claude", reqs[0].PreferProvider)
+		assert.Empty(t, reqs[0].Provider)
+		assert.Equal(t, provider.Settings{
+			CodexModel:     "gpt-5.4-mini",
+			CodexSandbox:   "workspace-write",
+			ClaudeModel:    "haiku",
+			PermissionMode: "acceptEdits",
+		}, reqs[0].Settings)
+	})
+
+	t.Run("voice request applies preferred provider and drive models", func(t *testing.T) {
+		h := subject(t)
+		require.Equal(t, http.StatusOK, h.do("POST", "/app/v1/threads/support/messages", map[string]any{"text": "Quick check", "voice": true}, nil))
+		h.waitDone("support", 2)
+
+		reqs := h.run.requests()
+		require.Len(t, reqs, 1)
+		assert.Equal(t, "claude", reqs[0].PreferProvider)
+		assert.Equal(t, "haiku", reqs[0].Settings.ClaudeModel)
+		assert.Equal(t, "gpt-5.4-mini", reqs[0].Settings.CodexModel)
+	})
+
+	t.Run("Regular typed messages and background turns keep normal agent settings", func(t *testing.T) {
+		h := subject(t)
+
+		// First a drive-mode turn.
+		require.Equal(t, http.StatusOK, h.do("POST", "/app/v1/threads/support/messages", map[string]any{"text": "In car", "drive_mode": true}, nil))
+		h.waitDone("support", 2)
+
+		// Then a regular typed turn on the same thread.
+		require.Equal(t, http.StatusOK, h.do("POST", "/app/v1/threads/support/messages", map[string]any{"text": "At desk"}, nil))
+		h.waitDone("support", 4)
+
+		// Then a background turn via Channel.Message (as used by hand_off / jobs).
+		done := make(chan struct{})
+		bg := h.ch.Message("support", "Run deep analysis", backgroundJob)
+		bg.ChatKey = "job:support:task-1"
+		bg.OnDone = func(router.TurnResult) { close(done) }
+		require.True(t, h.ch.Submit(bg))
+		<-done
+
+		reqs := h.run.requests()
+		require.Len(t, reqs, 3)
+
+		assert.Equal(t, "claude", reqs[0].PreferProvider)
+		assert.Equal(t, "haiku", reqs[0].Settings.ClaudeModel)
+
+		assert.Empty(t, reqs[1].PreferProvider)
+		assert.Equal(t, "gpt-5.4", reqs[1].Settings.CodexModel)
+		assert.Equal(t, "opus", reqs[1].Settings.ClaudeModel)
+
+		assert.Empty(t, reqs[2].PreferProvider)
+		assert.Equal(t, "gpt-5.4", reqs[2].Settings.CodexModel)
+		assert.Equal(t, "opus", reqs[2].Settings.ClaudeModel)
 	})
 }
 

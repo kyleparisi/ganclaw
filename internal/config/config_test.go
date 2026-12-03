@@ -469,3 +469,85 @@ func TestTTSAPIKey(t *testing.T) {
 		assert.ErrorContains(t, err, "GANCLAW_ELEVENLABS_API_KEY is empty")
 	})
 }
+
+func TestDriveModeConfig(t *testing.T) {
+	subject := Load
+
+	t.Run("Parses global and per-agent drive mode settings", func(t *testing.T) {
+		cfg, err := subject(writeConfig(t, `
+state_dir = "/var/lib/ganclaw"
+providers = ["codex", "claude", "antigravity"]
+
+[app]
+listen = "127.0.0.1:8443"
+
+[app.drive]
+provider = "claude"
+codex_model = "gpt-5.4-mini"
+claude_model = "haiku"
+antigravity_model = "gemini-fast"
+
+[[agents]]
+name = "assistant"
+workspace = "/srv/agents/assistant"
+
+[[agents]]
+name = "sales"
+workspace = "/srv/agents/sales"
+drive_provider = "antigravity"
+drive_codex_model = "o4-mini"
+drive_claude_model = "sonnet"
+drive_antigravity_model = "gemini-flash"
+`))
+		require.NoError(t, err)
+		assert.Equal(t, DriveMode{
+			Provider:         "claude",
+			CodexModel:       "gpt-5.4-mini",
+			ClaudeModel:      "haiku",
+			AntigravityModel: "gemini-fast",
+		}, cfg.App.Drive)
+
+		sales, ok := cfg.Agent("sales")
+		require.True(t, ok)
+		assert.Equal(t, "antigravity", sales.DriveProvider)
+		assert.Equal(t, "o4-mini", sales.DriveCodexModel)
+		assert.Equal(t, "sonnet", sales.DriveClaudeModel)
+		assert.Equal(t, "gemini-flash", sales.DriveAntigravityModel)
+	})
+
+	t.Run("Rejects unknown global drive provider", func(t *testing.T) {
+		_, err := subject(writeConfig(t, validConfig+`
+[app]
+listen = "127.0.0.1:8443"
+
+[app.drive]
+provider = "unknown-ai"
+`))
+		assert.ErrorContains(t, err, `app.drive: provider: unknown provider "unknown-ai"`)
+	})
+
+	t.Run("Rejects global drive provider not listed in providers", func(t *testing.T) {
+		_, err := subject(writeConfig(t, `
+providers = ["codex"]
+`+validConfig+`
+[app]
+listen = "127.0.0.1:8443"
+
+[app.drive]
+provider = "claude"
+`))
+		assert.ErrorContains(t, err, `app.drive: provider "claude" is not in providers`)
+	})
+
+	t.Run("Rejects unknown per-agent drive provider", func(t *testing.T) {
+		body := strings.Replace(validConfig, `name = "mail"`, "name = \"mail\"\ndrive_provider = \"bogus\"", 1)
+		_, err := subject(writeConfig(t, body))
+		assert.ErrorContains(t, err, `agent "mail": drive_provider: unknown provider "bogus"`)
+	})
+
+	t.Run("Rejects per-agent drive provider not listed in providers", func(t *testing.T) {
+		body := strings.Replace(validConfig, `name = "mail"`, "name = \"mail\"\ndrive_provider = \"antigravity\"", 1)
+		_, err := subject(writeConfig(t, body))
+		assert.ErrorContains(t, err, `agent "mail": drive_provider "antigravity" is not in providers`)
+	})
+}

@@ -69,7 +69,8 @@ type Contact struct {
 // App configures the channel for ganclaw's native apps: HTTPS for requests
 // and a WebSocket for live updates. Off unless Listen is set.
 type App struct {
-	APNs apns.Config `toml:"apns"`
+	APNs  apns.Config `toml:"apns"`
+	Drive DriveMode   `toml:"drive"`
 	// Listen is the address to serve on, e.g. "0.0.0.0:8443". Without
 	// TLSCert/TLSKey it must be a loopback address, for use behind a
 	// reverse proxy that terminates TLS: device tokens never cross the
@@ -80,6 +81,18 @@ type App struct {
 	// PublicURL is how phones reach this server, e.g.
 	// "https://ganclaw.example.com". `ganclaw app pair` shows it.
 	PublicURL string `toml:"public_url"`
+}
+
+// DriveMode configures an optional preferred provider and per-provider model
+// overrides for conversational drive-mode turns in the native app. Background
+// work (hand_off, ask_agent, scheduled jobs) keeps the agent's normal settings.
+type DriveMode struct {
+	// Provider prefers this configured provider for drive-mode turns, falling
+	// back to the remaining configured providers if it is unavailable.
+	Provider         string `toml:"provider"`
+	CodexModel       string `toml:"codex_model"`
+	ClaudeModel      string `toml:"claude_model"`
+	AntigravityModel string `toml:"antigravity_model"`
 }
 
 // Enabled reports whether the app channel is configured.
@@ -240,6 +253,12 @@ type Agent struct {
 	AntigravityMode  string `toml:"antigravity_mode"`
 	ClaudeModel      string `toml:"claude_model"`
 	PermissionMode   string `toml:"permission_mode"`
+	// Per-agent drive-mode overrides; empty falls back to [app.drive], then
+	// the agent's and provider's normal settings.
+	DriveProvider         string `toml:"drive_provider"`
+	DriveCodexModel       string `toml:"drive_codex_model"`
+	DriveClaudeModel      string `toml:"drive_claude_model"`
+	DriveAntigravityModel string `toml:"drive_antigravity_model"`
 }
 
 type Telegram struct {
@@ -341,9 +360,12 @@ func (c *Config) Validate() error {
 		errs = append(errs, errors.New("state_dir is required"))
 	}
 	for _, p := range c.Providers {
-		if p != "codex" && p != "claude" && p != "antigravity" {
+		if !validProvider(p) {
 			errs = append(errs, fmt.Errorf("providers: unknown provider %q", p))
 		}
+	}
+	if err := c.validateDriveProvider("app.drive: provider", c.App.Drive.Provider); err != nil {
+		errs = append(errs, err)
 	}
 	if c.Antigravity.Mode != "" && c.Antigravity.Mode != "accept-edits" && c.Antigravity.Mode != "plan" && c.Antigravity.Mode != "auto" {
 		errs = append(errs, errors.New("antigravity: mode must be accept-edits, plan or auto"))
@@ -355,6 +377,9 @@ func (c *Config) Validate() error {
 	for i, a := range c.Agents {
 		if a.AntigravityMode != "" && a.AntigravityMode != "accept-edits" && a.AntigravityMode != "plan" && a.AntigravityMode != "auto" {
 			errs = append(errs, fmt.Errorf("agent %q: invalid antigravity_mode", a.Name))
+		}
+		if err := c.validateDriveProvider(fmt.Sprintf("agent %q: drive_provider", a.Name), a.DriveProvider); err != nil {
+			errs = append(errs, err)
 		}
 		switch {
 		case a.Name == "":
@@ -560,6 +585,23 @@ func (t Telegram) Token(getenv func(string) string) (string, error) {
 		return "", fmt.Errorf("telegram %q: environment variable %s is empty", t.Name, t.TokenEnv)
 	}
 	return v, nil
+}
+
+func validProvider(p string) bool {
+	return p == "codex" || p == "claude" || p == "antigravity"
+}
+
+func (c *Config) validateDriveProvider(field, p string) error {
+	if p == "" {
+		return nil
+	}
+	if !validProvider(p) {
+		return fmt.Errorf("%s: unknown provider %q", field, p)
+	}
+	if len(c.Providers) > 0 && !slices.Contains(c.Providers, p) {
+		return fmt.Errorf("%s %q is not in providers", field, p)
+	}
+	return nil
 }
 
 func validMCPName(s string) bool {

@@ -292,6 +292,118 @@ func TestProviderRun(t *testing.T) {
 		assert.Empty(t, resumeParams.Config)
 	})
 
+	t.Run("Model override change re-resumes a loaded thread and passes model to turn/start", func(t *testing.T) {
+		var resumeModels []string
+		var turnModels []string
+		server := &fakeAppServer{
+			Handle: func(s *fakeAppServer, method string, params json.RawMessage) (any, *rpcError) {
+				switch method {
+				case "thread/start":
+					var p threadParams
+					assert.NoError(t, json.Unmarshal(params, &p))
+					assert.Equal(t, "gpt-5.4", p.Model)
+					return threadResult("thread-m"), nil
+				case "thread/resume":
+					var p threadParams
+					assert.NoError(t, json.Unmarshal(params, &p))
+					resumeModels = append(resumeModels, p.Model)
+					return threadResult(p.ThreadID), nil
+				case "turn/start":
+					var p turnStartParams
+					assert.NoError(t, json.Unmarshal(params, &p))
+					turnModels = append(turnModels, p.Model)
+					s.NotifyAfterReply("item/completed", itemEvent(p.ThreadID, "turn-1", agentItem("m1", "final_answer", "ok")))
+					s.NotifyAfterReply("turn/completed", completed(p.ThreadID, "turn-1", "completed", nil))
+					return turnResult("turn-1"), nil
+				}
+				return nil, &rpcError{Code: -32601, Message: method}
+			},
+		}
+		subject, err := New(context.Background(), Config{
+			Bin:     "codex-test",
+			Model:   "gpt-5.4",
+			Sandbox: "workspace-write",
+			Exec:    server.Exec(),
+		})
+		require.NoError(t, err)
+		defer subject.Close()
+
+		// Normal turn starts the thread with the default configured model.
+		res, err := subject.Run(context.Background(), provider.Request{Cwd: "/work/agent", Prompt: "normal 1"})
+		require.NoError(t, err)
+
+		// Second normal turn reuses the loaded thread without thread/resume.
+		_, err = subject.Run(context.Background(), provider.Request{Cwd: "/work/agent", Session: res.Session, Prompt: "normal 2"})
+		require.NoError(t, err)
+
+		// Drive-mode turn with a faster model re-resumes the thread with the new model.
+		_, err = subject.Run(context.Background(), provider.Request{
+			Cwd:      "/work/agent",
+			Session:  res.Session,
+			Prompt:   "drive 1",
+			Settings: provider.Settings{CodexModel: "gpt-5.4-mini"},
+		})
+		require.NoError(t, err)
+
+		// Second drive-mode turn with the same model skips thread/resume.
+		_, err = subject.Run(context.Background(), provider.Request{
+			Cwd:      "/work/agent",
+			Session:  res.Session,
+			Prompt:   "drive 2",
+			Settings: provider.Settings{CodexModel: "gpt-5.4-mini"},
+		})
+		require.NoError(t, err)
+
+		// Returning to normal chat re-resumes with the normal model.
+		_, err = subject.Run(context.Background(), provider.Request{Cwd: "/work/agent", Session: res.Session, Prompt: "normal 3"})
+		require.NoError(t, err)
+
+		assert.Equal(t, []string{"gpt-5.4-mini", "gpt-5.4"}, resumeModels)
+		assert.Equal(t, []string{"gpt-5.4", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-mini", "gpt-5.4"}, turnModels)
+	})
+
+	t.Run("Returning to an unconfigured base model restores the thread default model", func(t *testing.T) {
+		var resumeModels []string
+		var turnModels []string
+		server := &fakeAppServer{
+			Handle: func(s *fakeAppServer, method string, params json.RawMessage) (any, *rpcError) {
+				switch method {
+				case "thread/start":
+					return map[string]any{"thread": map[string]any{"id": "thread-def"}, "model": "gpt-5.4"}, nil
+				case "thread/resume":
+					var p threadParams
+					assert.NoError(t, json.Unmarshal(params, &p))
+					resumeModels = append(resumeModels, p.Model)
+					return map[string]any{"thread": map[string]any{"id": p.ThreadID}, "model": p.Model}, nil
+				case "turn/start":
+					var p turnStartParams
+					assert.NoError(t, json.Unmarshal(params, &p))
+					turnModels = append(turnModels, p.Model)
+					s.NotifyAfterReply("item/completed", itemEvent(p.ThreadID, "turn-1", agentItem("m1", "final_answer", "ok")))
+					s.NotifyAfterReply("turn/completed", completed(p.ThreadID, "turn-1", "completed", nil))
+					return turnResult("turn-1"), nil
+				}
+				return nil, &rpcError{Code: -32601, Message: method}
+			},
+		}
+		subject := newTestProvider(t, server)
+
+		res, err := subject.Run(context.Background(), provider.Request{Cwd: "/work/agent", Prompt: "normal 1"})
+		require.NoError(t, err)
+		_, err = subject.Run(context.Background(), provider.Request{
+			Cwd:      "/work/agent",
+			Session:  res.Session,
+			Prompt:   "drive 1",
+			Settings: provider.Settings{CodexModel: "gpt-5.4-mini"},
+		})
+		require.NoError(t, err)
+		_, err = subject.Run(context.Background(), provider.Request{Cwd: "/work/agent", Session: res.Session, Prompt: "normal 2"})
+		require.NoError(t, err)
+
+		assert.Equal(t, []string{"gpt-5.4-mini", "gpt-5.4"}, resumeModels)
+		assert.Equal(t, []string{"", "gpt-5.4-mini", "gpt-5.4"}, turnModels)
+	})
+
 	t.Run("Images are attached as localImage inputs", func(t *testing.T) {
 		server := &fakeAppServer{
 			Handle: func(s *fakeAppServer, method string, params json.RawMessage) (any, *rpcError) {

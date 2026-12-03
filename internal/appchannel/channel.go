@@ -173,6 +173,9 @@ func (c *Channel) restoreInbox(ctx context.Context, entries []store.AppInboxEntr
 		}
 		msg := c.Message(entry.Thread, prompt, "")
 		msg.Batch = true
+		if entry.DriveMode {
+			c.applyDriveSettings(entry.Thread, &msg)
+		}
 		msg.AppInboxIDs = []int64{entry.ID}
 		if len(files) > 0 {
 			msg.Fetch = c.fetcher(files)
@@ -192,6 +195,17 @@ func (c *Channel) restoreInbox(ctx context.Context, entries []store.AppInboxEntr
 		}
 	}
 	c.sendMu.Unlock()
+}
+
+// applyDriveSettings applies the agent's optional drive-mode provider and
+// model overrides to a conversational drive-mode turn.
+func (c *Channel) applyDriveSettings(agentName string, msg *router.Message) {
+	a, ok := c.Agents[agentName]
+	if !ok {
+		return
+	}
+	msg.PreferProvider = a.Drive.Provider
+	msg.Settings = a.Drive.Settings
 }
 
 // ChatKey is the conversation key of an agent's app thread. A job run in

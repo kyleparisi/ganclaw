@@ -94,8 +94,10 @@ type server struct {
 }
 
 type loadedThread struct {
-	sandbox string
-	noMCP   bool
+	model        string
+	defaultModel string
+	sandbox      string
+	noMCP        bool
 }
 
 func (s *server) exited() bool {
@@ -261,7 +263,7 @@ func (p *Provider) run(ctx context.Context, srv *server, req provider.Request) (
 	}
 	start := time.Now()
 
-	threadID, err := p.ensureThread(ctx, srv, req)
+	threadID, turnModel, err := p.ensureThread(ctx, srv, req)
 	if err != nil {
 		return provider.Result{}, err
 	}
@@ -291,6 +293,7 @@ func (p *Provider) run(ctx context.Context, srv *server, req provider.Request) (
 	if err := srv.rpc.call(ctx, "turn/start", turnStartParams{
 		ThreadID: threadID,
 		Input:    input,
+		Model:    turnModel,
 	}, &started); err != nil {
 		return provider.Result{Session: threadID}, p.wrapCallErr("turn/start", err)
 	}
@@ -337,8 +340,8 @@ func (p *Provider) run(ctx context.Context, srv *server, req provider.Request) (
 }
 
 // ensureThread starts a new thread or resumes an existing one into this
-// process, returning its ID.
-func (p *Provider) ensureThread(ctx context.Context, srv *server, req provider.Request) (string, error) {
+// process, returning its ID and the model to pass on turn/start.
+func (p *Provider) ensureThread(ctx context.Context, srv *server, req provider.Request) (string, string, error) {
 	// Instructions go with resumes too, so changes to an agent's files
 	// reach existing conversations.
 	params := threadParams{
@@ -351,35 +354,54 @@ func (p *Provider) ensureThread(ctx context.Context, srv *server, req provider.R
 	if req.Settings.NoMCP {
 		cfg, err := p.noMCPConfig(ctx, srv, req.Cwd)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		params.Config = cfg
 	}
 	var resp threadResponse
+	var defaultModel string
 	if req.Session == "" {
 		params.ServiceName = "ganclaw"
 		if err := srv.rpc.call(ctx, "thread/start", params, &resp); err != nil {
-			return "", p.wrapCallErr("thread/start", err)
+			return "", "", p.wrapCallErr("thread/start", err)
+		}
+		if params.Model == "" {
+			defaultModel = resp.Model
 		}
 		p.log.Info("thread started", "thread", resp.Thread.ID, "model", resp.Model, "cwd", req.Cwd)
 	} else {
 		p.mu.Lock()
 		prev, loaded := srv.loaded[req.Session]
 		p.mu.Unlock()
-		if loaded && prev.sandbox == params.Sandbox && prev.noMCP == req.Settings.NoMCP {
-			return req.Session, nil
+		defaultModel = prev.defaultModel
+		// If a previous turn on this loaded thread overrode the model and this
+		// turn relies on Codex's default (empty model), restore the thread's
+		// original default model explicitly so the override doesn't stick.
+		if loaded && params.Model == "" && prev.model != "" && prev.defaultModel != "" {
+			params.Model = prev.defaultModel
+		}
+		if loaded && prev.model == params.Model && prev.sandbox == params.Sandbox && prev.noMCP == req.Settings.NoMCP {
+			return req.Session, params.Model, nil
 		}
 		params.ThreadID = req.Session
 		params.ExcludeTurns = true
 		if err := srv.rpc.call(ctx, "thread/resume", params, &resp); err != nil {
-			return "", p.wrapCallErr("thread/resume", err)
+			return "", "", p.wrapCallErr("thread/resume", err)
+		}
+		if defaultModel == "" && params.Model == "" {
+			defaultModel = resp.Model
 		}
 		p.log.Info("thread resumed", "thread", resp.Thread.ID, "model", resp.Model)
 	}
 	p.mu.Lock()
-	srv.loaded[resp.Thread.ID] = loadedThread{sandbox: params.Sandbox, noMCP: req.Settings.NoMCP}
+	srv.loaded[resp.Thread.ID] = loadedThread{
+		model:        params.Model,
+		defaultModel: defaultModel,
+		sandbox:      params.Sandbox,
+		noMCP:        req.Settings.NoMCP,
+	}
 	p.mu.Unlock()
-	return resp.Thread.ID, nil
+	return resp.Thread.ID, params.Model, nil
 }
 
 // noMCPConfig returns per-thread config overrides that disable every MCP server

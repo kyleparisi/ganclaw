@@ -362,8 +362,9 @@ func (c *Channel) handleSend(w http.ResponseWriter, r *http.Request) {
 		files = append(files, f)
 	}
 
+	driveMode := req.Voice || req.DriveMode
 	prompt := req.Text
-	if req.Voice || req.DriveMode {
+	if driveMode {
 		prompt = fmt.Sprintf(DriveWorkPrefix, n, "app:"+n) + prompt
 	}
 	if req.Voice {
@@ -399,7 +400,7 @@ func (c *Channel) handleSend(w http.ResponseWriter, r *http.Request) {
 	if isStop {
 		m, err = c.Store.AddAppMessage(ctx, message)
 	} else {
-		m, err = c.Store.AddAppInboxMessage(ctx, message, prompt, fileIDs)
+		m, err = c.Store.AddAppInboxMessage(ctx, message, prompt, fileIDs, driveMode)
 	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed", err.Error())
@@ -409,6 +410,9 @@ func (c *Channel) handleSend(w http.ResponseWriter, r *http.Request) {
 
 	msg := c.Message(n, prompt, "")
 	msg.Batch = true
+	if driveMode && !isStop {
+		c.applyDriveSettings(n, &msg)
+	}
 	if !isStop {
 		msg.AppInboxIDs = []int64{m.ID}
 	}

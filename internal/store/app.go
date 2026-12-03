@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS app_inbox (
  message_id INTEGER PRIMARY KEY,
  thread TEXT NOT NULL,
  prompt TEXT NOT NULL,
- file_ids TEXT NOT NULL
+ file_ids TEXT NOT NULL,
+ drive_mode INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS app_reads (
  thread TEXT PRIMARY KEY,
@@ -147,6 +148,9 @@ func (s *Store) initApp() error {
 			SELECT thread, MAX(id) FROM app_messages WHERE thread NOT LIKE 'task:%' AND ` + conversation + ` AND quiet = 0 GROUP BY thread`); err != nil {
 			return err
 		}
+	}
+	if err := s.ensureAppColumn("app_inbox", "drive_mode", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
 	}
 	return nil
 }

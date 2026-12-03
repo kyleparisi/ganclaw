@@ -15,8 +15,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/kyleparisi/ganclaw/internal/agent"
 	"github.com/kyleparisi/ganclaw/internal/config"
 	"github.com/kyleparisi/ganclaw/internal/logx"
+	"github.com/kyleparisi/ganclaw/internal/provider"
 )
 
 func TestAppStartup(t *testing.T) {
@@ -169,5 +171,74 @@ func TestServeApp(t *testing.T) {
 		_, err = listenApp(config.App{Listen: busy.Addr().String()})
 
 		assert.ErrorContains(t, err, "app listen "+busy.Addr().String())
+	})
+}
+
+func TestBuildAgent(t *testing.T) {
+	subject := buildAgent
+
+	t.Run("Inherits global drive settings when per-agent drive fields are empty", func(t *testing.T) {
+		global := config.DriveMode{
+			Provider:         "claude",
+			CodexModel:       "gpt-5.4-mini",
+			ClaudeModel:      "haiku",
+			AntigravityModel: "gemini-fast",
+		}
+		a := config.Agent{
+			Name:             "support",
+			Workspace:        "/srv/agents/support",
+			CodexModel:       "gpt-5.4",
+			Sandbox:          "workspace-write",
+			ClaudeModel:      "opus",
+			PermissionMode:   "acceptEdits",
+			AntigravityModel: "gemini-pro",
+			AntigravityMode:  "auto",
+		}
+
+		got := subject(a, global, "appendix")
+
+		assert.Equal(t, provider.Settings{
+			CodexModel:       "gpt-5.4",
+			CodexSandbox:     "workspace-write",
+			ClaudeModel:      "opus",
+			PermissionMode:   "acceptEdits",
+			AntigravityModel: "gemini-pro",
+			AntigravityMode:  "auto",
+		}, got.Settings)
+		assert.Equal(t, agent.DriveSettings{
+			Provider: "claude",
+			Settings: provider.Settings{
+				CodexModel:       "gpt-5.4-mini",
+				ClaudeModel:      "haiku",
+				AntigravityModel: "gemini-fast",
+			},
+		}, got.Drive)
+	})
+
+	t.Run("Per-agent drive fields override global drive defaults individually", func(t *testing.T) {
+		global := config.DriveMode{
+			Provider:         "claude",
+			CodexModel:       "gpt-5.4-mini",
+			ClaudeModel:      "haiku",
+			AntigravityModel: "gemini-fast",
+		}
+		a := config.Agent{
+			Name:                  "sales",
+			Workspace:             "/srv/agents/sales",
+			DriveProvider:         "codex",
+			DriveCodexModel:       "o4-mini",
+			DriveAntigravityModel: "gemini-flash",
+		}
+
+		got := subject(a, global, "")
+
+		assert.Equal(t, agent.DriveSettings{
+			Provider: "codex",
+			Settings: provider.Settings{
+				CodexModel:       "o4-mini",
+				ClaudeModel:      "haiku",
+				AntigravityModel: "gemini-flash",
+			},
+		}, got.Drive)
 	})
 }
