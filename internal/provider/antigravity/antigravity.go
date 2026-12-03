@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kyleparisi/ganclaw/internal/procexec"
@@ -30,7 +31,13 @@ type Config struct {
 	Environ                   func() []string
 	Exec                      procexec.Exec
 }
-type Provider struct{ cfg Config }
+type Provider struct {
+	cfg         Config
+	reapTimeout time.Duration
+	mu          sync.Mutex
+	closed      bool
+	wg          sync.WaitGroup
+}
 
 func New(cfg Config) *Provider {
 	if cfg.Bin == "" {
@@ -48,10 +55,36 @@ func New(cfg Config) *Provider {
 	if cfg.Exec.Start == nil {
 		cfg.Exec = procexec.OS
 	}
-	return &Provider{cfg: cfg}
+	return &Provider{cfg: cfg, reapTimeout: 3 * time.Second}
 }
 func (*Provider) Name() string { return "antigravity" }
-func (*Provider) Close() error { return nil }
+func (p *Provider) Close() error {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	p.wg.Wait()
+	return nil
+}
+
+func (p *Provider) reap(proc *procexec.Proc) {
+	timeout := p.reapTimeout
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	done := make(chan struct{})
+	go func() { _, _ = io.Copy(io.Discard, proc.Stdout); _ = proc.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		if proc.Kill != nil {
+			_ = proc.Kill()
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+		}
+	}
+}
 
 type wire struct {
 	ID     json.RawMessage `json:"id"`
@@ -206,25 +239,42 @@ func (p *Provider) Run(ctx context.Context, req provider.Request) (provider.Resu
 	if sandbox == "read-only" || sandbox == "workspace-write" || mode == "auto" || p.cfg.Mode == "auto" {
 		args = append(args, "--sandbox")
 	}
-	proc, err := p.cfg.Exec.Start(ctx, procexec.Cmd{Bin: bin, Args: args, Env: env, Dir: cwd, Stderr: io.Discard})
+	procCtx, procCancel := context.WithCancel(context.WithoutCancel(ctx))
+	stopCancel := context.AfterFunc(ctx, procCancel)
+	if ctx.Err() != nil {
+		stopCancel()
+		procCancel()
+	}
+	proc, err := p.cfg.Exec.Start(procCtx, procexec.Cmd{Bin: bin, Args: args, Env: env, Dir: cwd, Stderr: io.Discard})
 	if err != nil {
+		stopCancel()
+		procCancel()
 		return provider.Result{}, fmt.Errorf("start antigravity: %w: %v", provider.ErrUnavailable, err)
 	}
+	reapAsync := false
 	defer func() {
+		// Close stdin immediately so agy acp starts shutting down.
 		_ = proc.Stdin.Close()
-		done := make(chan struct{})
-		go func() { _, _ = io.Copy(io.Discard, proc.Stdout); _ = proc.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			if proc.Kill != nil {
-				_ = proc.Kill()
+		if reapAsync {
+			// Detach from the turn context so router cleanup cancelling ctx
+			// doesn't send SIGINT before agy acp finishes exiting on stdin EOF.
+			stopCancel()
+			p.mu.Lock()
+			if !p.closed {
+				p.wg.Add(1)
+				p.mu.Unlock()
+				go func() {
+					defer p.wg.Done()
+					defer procCancel()
+					p.reap(proc)
+				}()
+				return
 			}
-			select {
-			case <-done:
-			case <-time.After(time.Second):
-			}
+			p.mu.Unlock()
 		}
+		stopCancel()
+		p.reap(proc)
+		procCancel()
 	}()
 	// Give each configured server an unpredictable session-specific name so a
 	// workspace or global server cannot impersonate one when requesting approval.
@@ -357,6 +407,7 @@ func (p *Provider) Run(ctx context.Context, req provider.Request) (provider.Resu
 	if res.Text == "" {
 		return res, fmt.Errorf("antigravity: %w: no response text", provider.ErrUnavailable)
 	}
+	reapAsync = true
 	if req.OnDelta != nil {
 		req.OnDelta(res.Text)
 	}

@@ -45,6 +45,20 @@ func TestMeCapabilities(t *testing.T) {
 		require.Equal(t, http.StatusOK, h.do("GET", "/app/v1/me", nil, &resp))
 		assert.True(t, resp.Capabilities.TTS)
 	})
+
+	t.Run("Reports tts true when TTSStream is configured", func(t *testing.T) {
+		h := subject(t, func(provider.Request) string { return "ok" })
+		h.ch.TTSStream = func(context.Context, string) (tts.Stream, error) {
+			return tts.Stream{Body: io.NopCloser(bytes.NewReader([]byte("mp3"))), ContentType: "audio/mpeg"}, nil
+		}
+		h.pair()
+
+		var resp struct {
+			Capabilities AppCapabilities `json:"capabilities"`
+		}
+		require.Equal(t, http.StatusOK, h.do("GET", "/app/v1/me", nil, &resp))
+		assert.True(t, resp.Capabilities.TTS)
+	})
 }
 
 func TestTTSEndpoint(t *testing.T) {
@@ -201,5 +215,94 @@ func TestTTSEndpoint(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, h.do("POST", "/app/v1/tts", map[string]string{"text": "too long"}, &errBody))
 		assert.Equal(t, "bad_request", errBody.Error.Code)
 		assert.Equal(t, "text exceeds 1000 characters", errBody.Error.Message)
+	})
+
+	t.Run("Streams audio chunks incrementally when TTSStream is configured", func(t *testing.T) {
+		h := subject(t, func(provider.Request) string { return "ok" })
+		pr, pw := io.Pipe()
+		releaseSecond := make(chan struct{})
+		var gotText string
+		h.ch.TTSStream = func(_ context.Context, text string) (tts.Stream, error) {
+			gotText = text
+			go func() {
+				_, _ = pw.Write([]byte("chunk-one:"))
+				<-releaseSecond
+				_, _ = pw.Write([]byte("chunk-two"))
+				_ = pw.Close()
+			}()
+			return tts.Stream{Body: pr, ContentType: "audio/mpeg"}, nil
+		}
+		h.pair()
+
+		reqBody, err := json.Marshal(map[string]string{"text": "  Build green.  "})
+		require.NoError(t, err)
+		req, err := http.NewRequest(http.MethodPost, h.srv.URL+"/app/v1/tts", bytes.NewReader(reqBody))
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+h.token)
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "audio/mpeg", resp.Header.Get("Content-Type"))
+		assert.Equal(t, "no-store", resp.Header.Get("Cache-Control"))
+		assert.Equal(t, "nosniff", resp.Header.Get("X-Content-Type-Options"))
+		assert.Empty(t, resp.Header.Get("Content-Length"))
+
+		first := make([]byte, len("chunk-one:"))
+		_, err = io.ReadFull(resp.Body, first)
+		require.NoError(t, err)
+		assert.Equal(t, "chunk-one:", string(first))
+
+		close(releaseSecond)
+		rest, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.Equal(t, "chunk-two", string(rest))
+		assert.Equal(t, "Build green.", gotText)
+	})
+
+	t.Run("Maps TTSStream errors before writing response headers", func(t *testing.T) {
+		h := subject(t, func(provider.Request) string { return "ok" })
+		h.ch.TTSStream = func(context.Context, string) (tts.Stream, error) {
+			return tts.Stream{}, &tts.Error{Kind: tts.ErrQuota, StatusCode: 401, Message: "TTS quota exceeded"}
+		}
+		h.pair()
+
+		var errBody struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		require.Equal(t, http.StatusTooManyRequests, h.do("POST", "/app/v1/tts", map[string]string{"text": "Hello"}, &errBody))
+		assert.Equal(t, "tts_quota_exceeded", errBody.Error.Code)
+	})
+
+	t.Run("Aborts HTTP stream when upstream fails mid-response", func(t *testing.T) {
+		h := subject(t, func(provider.Request) string { return "ok" })
+		pr, pw := io.Pipe()
+		h.ch.TTSStream = func(context.Context, string) (tts.Stream, error) {
+			go func() {
+				_, _ = pw.Write([]byte("partial-mp3"))
+				_ = pw.CloseWithError(errors.New("upstream dropped"))
+			}()
+			return tts.Stream{Body: pr, ContentType: "audio/mpeg"}, nil
+		}
+		h.pair()
+
+		reqBody, err := json.Marshal(map[string]string{"text": "Hello"})
+		require.NoError(t, err)
+		req, err := http.NewRequest(http.MethodPost, h.srv.URL+"/app/v1/tts", bytes.NewReader(reqBody))
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+h.token)
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		_, err = io.ReadAll(resp.Body)
+		require.Error(t, err)
 	})
 }

@@ -70,7 +70,7 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate, AVAudioPl
     private nonisolated static let sessionQueue = DispatchQueue(label: "ganclaw.audio-session", qos: .userInitiated)
 
     /// How long a pause ends an utterance.
-    private let silence: TimeInterval = 1.3
+    private let silence: TimeInterval = 0.85
 
     init(check: CapabilityCheck) {
         self.check = check

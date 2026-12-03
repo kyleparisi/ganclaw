@@ -549,4 +549,15 @@ extension AppMessage {
         }
         return (text, false)
     }
+
+    /// Returns the spoken prefix of a streaming reply once a complete "---"
+    /// separator line (followed by a newline) has arrived, meaning the spoken
+    /// summary is finalized and safe to prefetch for TTS.
+    static func finalizedSpokenPrefix(in streamingText: String) -> String? {
+        let lines = streamingText.components(separatedBy: "\n")
+        guard let i = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "---" }),
+              i + 1 < lines.count else { return nil }
+        let spoken = lines[..<i].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return spoken.isEmpty ? nil : spoken
+    }
 }
