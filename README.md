@@ -319,7 +319,9 @@ Optional server-side neural TTS (`[tts]`) adds `POST /app/v1/tts` (returning
 Configure `provider = "elevenlabs"`, `api_key_env` (read from the environment
 and stripped from agent subprocesses), and `voice_id`. `model` defaults to
 `eleven_flash_v2_5` for low latency and 0.5x credit usage on ElevenLabs' free
-tier. When `[tts]` is omitted, TTS is disabled and native clients use on-device
+tier; `eleven_v3*` and `eleven_v4*` models (such as `eleven_v4_turbo`)
+automatically stream over ElevenLabs' Text to Dialogue WebSocket. When `[tts]`
+is omitted, TTS is disabled and native clients use on-device
 speech with no extra requests; when enabled, clients automatically fall back
 silently to on-device speech if offline, timed out, or out of quota.
 

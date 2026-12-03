@@ -64,7 +64,7 @@ type Stream struct {
 	ContentType string
 }
 
-// Config configures a TTS Client. Side effects (Do) can be replaced inline in tests.
+// Config configures a TTS Client. Side effects (Do, Dial) can be replaced inline in tests.
 type Config struct {
 	Provider     string
 	APIKey       string
@@ -75,12 +75,14 @@ type Config struct {
 	Timeout      time.Duration
 	MaxTextRunes int
 	Do           func(*http.Request) (*http.Response, error)
+	Dial         func(ctx context.Context, rawURL string, header http.Header) (WSConn, *http.Response, error)
 }
 
 // Client synthesizes text to audio via an external TTS provider.
 // Never log requests: their headers carry API credentials.
 type Client struct {
 	do           func(*http.Request) (*http.Response, error)
+	dial         func(ctx context.Context, rawURL string, header http.Header) (WSConn, *http.Response, error)
 	baseURL      string
 	apiKey       string
 	voiceID      string
@@ -112,7 +114,7 @@ func New(cfg Config) (*Client, error) {
 		return nil, errors.New("tts: max text length must not be negative")
 	}
 
-	model := cfg.Model
+	model := strings.TrimSpace(cfg.Model)
 	if model == "" {
 		model = DefaultModel
 	}
@@ -143,9 +145,14 @@ func New(cfg Config) (*Client, error) {
 		}
 		do = httpClient.Do
 	}
+	dial := cfg.Dial
+	if dial == nil {
+		dial = newDefaultDialer()
+	}
 
 	return &Client{
 		do:           do,
+		dial:         dial,
 		baseURL:      baseURL,
 		apiKey:       apiKey,
 		voiceID:      cfg.VoiceID,
@@ -177,6 +184,9 @@ type elevenLabsRequest struct {
 
 // Synthesize converts text into spoken audio bytes.
 func (c *Client) Synthesize(ctx context.Context, text string) (Audio, error) {
+	if usesDialogueWebSocket(c.model) {
+		return c.synthesizeDialogue(ctx, text)
+	}
 	resp, reqCtx, cancel, err := c.sendRequest(ctx, text, false)
 	if err != nil {
 		return Audio{}, err
@@ -202,10 +212,14 @@ func (c *Client) Synthesize(ctx context.Context, text string) (Audio, error) {
 }
 
 // SynthesizeStream converts text into a streaming spoken audio response using
-// ElevenLabs' streaming endpoint. It reads the first non-empty chunk before
+// ElevenLabs' streaming HTTP endpoint (or the Text to Dialogue WebSocket for
+// eleven_v3* and eleven_v4* models). It reads the first non-empty chunk before
 // returning so empty or immediately failing upstream streams still report an
 // error before HTTP response headers are written.
 func (c *Client) SynthesizeStream(ctx context.Context, text string) (Stream, error) {
+	if usesDialogueWebSocket(c.model) {
+		return c.synthesizeDialogueStream(ctx, text)
+	}
 	resp, reqCtx, cancel, err := c.sendRequest(ctx, text, true)
 	if err != nil {
 		return Stream{}, err
@@ -251,16 +265,24 @@ func (c *Client) SynthesizeStream(ctx context.Context, text string) (Stream, err
 	}, nil
 }
 
-func (c *Client) sendRequest(ctx context.Context, text string, stream bool) (*http.Response, context.Context, context.CancelFunc, error) {
+func (c *Client) validateText(text string) (string, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
-		return nil, nil, nil, &Error{Kind: ErrBadRequest, Message: "text is required"}
+		return "", &Error{Kind: ErrBadRequest, Message: "text is required"}
 	}
 	if utf8.RuneCountInString(text) > c.maxTextRunes {
-		return nil, nil, nil, &Error{
+		return "", &Error{
 			Kind:    ErrBadRequest,
 			Message: fmt.Sprintf("text exceeds %d characters", c.maxTextRunes),
 		}
+	}
+	return text, nil
+}
+
+func (c *Client) sendRequest(ctx context.Context, text string, stream bool) (*http.Response, context.Context, context.CancelFunc, error) {
+	text, err := c.validateText(text)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
