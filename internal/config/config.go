@@ -216,7 +216,9 @@ type TTS struct {
 	// VoiceID selects the voice on the provider.
 	VoiceID string `toml:"voice_id"`
 	// Model selects the synthesis model; default "eleven_flash_v2_5" (low
-	// latency and 0.5x credit usage on the ElevenLabs free tier).
+	// latency and 0.5x credit usage on the ElevenLabs free tier). Eleven v3/v4
+	// models (e.g. "eleven_v4_turbo") automatically use ElevenLabs' Text to
+	// Dialogue WebSocket endpoint.
 	Model string `toml:"model"`
 	// OutputFormat selects the provider audio format; default "mp3_44100_128".
 	OutputFormat string `toml:"output_format"`
