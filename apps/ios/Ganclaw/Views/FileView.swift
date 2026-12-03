@@ -90,6 +90,7 @@ final class FileCache {
     private let cache = NSCache<NSString, PlatformImage>()
     func image(_ id: String) -> PlatformImage? { cache.object(forKey: id as NSString) }
     func store(_ img: PlatformImage, _ id: String) { cache.setObject(img, forKey: id as NSString) }
+    func remove(_ id: String) { cache.removeObject(forKey: id as NSString) }
 }
 
 /// Recording state for the composer's mic button. The audio itself goes

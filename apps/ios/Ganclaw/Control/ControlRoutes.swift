@@ -60,6 +60,12 @@ struct ControlRoutes {
             guard let agent = agent(body) else { return unknownAgent(body) }
             store.send(.draft(agent, str(body, "text")))
             return .ok
+        case ("POST", "/composer/paste"):
+            guard store.api != nil else { return .error("not paired", status: 409) }
+            guard let agent = agent(body) else { return unknownAgent(body) }
+            guard let b64 = body["base64"] as? String, let data = Data(base64Encoded: b64) else { return .error("base64 is required") }
+            store.addDraftAttachment(agent: agent, name: str(body, "name", default: "pasted.png"), mime: str(body, "mime", default: "image/png"), data: data)
+            return .ok
         case ("POST", "/send"):
             guard let agent = agent(body) else { return unknownAgent(body) }
             if body["text"] != nil { store.send(.draft(agent, str(body, "text"))) }

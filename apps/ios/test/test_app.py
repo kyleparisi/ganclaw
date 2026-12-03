@@ -170,6 +170,77 @@ def test_attachments(paired, fake):
     app.screenshot("11-thread-files")
 
 
+def test_pasted_images_appear_inline_above_composer(paired, fake):
+    app = paired
+    app.post("/navigate", {"route": "thread", "agent": "builder"})
+    app.wait_screen("thread:builder")
+    app.post("/type", {"agent": "builder", "text": "Look at this screenshot"})
+
+    # Two distinct valid PNG images (blue and coral 1x1 pixels) so thumbnails render inline.
+    blue_png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+    coral_png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+    app.post("/composer/paste", {"agent": "builder", "name": "first.png", "mime": "image/png", "base64": base64.b64encode(blue_png).decode()})
+    app.post("/composer/paste", {"agent": "builder", "name": "second.png", "mime": "image/png", "base64": base64.b64encode(coral_png).decode()})
+
+    # Pasting stays in the thread instead of opening the modal attach sheet.
+    assert app.state()["screen"] == "thread:builder"
+    assert not app.state()["attach"]["presented"]
+
+    attachments = wait_for(
+        lambda: (items := app.thread("builder").get("draft_attachments") or [])
+        and len(items) == 2
+        and all(p.get("file") for p in items)
+        and items,
+        what="inline pasted image uploads",
+    )
+    first_id, second_id = attachments[0]["id"], attachments[1]["id"]
+    strip = wait_for(lambda: app.element("composer.attachments"), what="inline attachment strip")
+    first_tile = wait_for(lambda: app.element(f"composer.attachment.{first_id}"), what="first thumbnail")
+    second_tile = wait_for(lambda: app.element(f"composer.attachment.{second_id}"), what="second thumbnail")
+    text_box = wait_for(lambda: app.element("composer.text"), what="composer text box")
+
+    # Pasted image strip and thumbnails appear inline above the input text box.
+    assert strip["frame"][1] + strip["frame"][3] <= text_box["frame"][1] + 2
+    assert first_tile["frame"][1] + first_tile["frame"][3] <= text_box["frame"][1] + 2
+    assert second_tile["frame"][1] + second_tile["frame"][3] <= text_box["frame"][1] + 2
+    app.screenshot("11b-composer-pasted-images")
+
+    # Removing one thumbnail keeps the other image and preserves the draft text.
+    app.tap(f"composer.attachment.remove.{first_id}")
+    wait_for(lambda: [p["id"] for p in app.thread("builder").get("draft_attachments") or []] == [second_id], what="removed first image")
+    assert app.thread("builder")["draft"] == "Look at this screenshot"
+
+    before_id = app.messages("builder")[-1]["id"] if app.messages("builder") else 0
+    app.tap("composer.send")
+    sent = wait_for(
+        lambda: next((m for m in app.messages("builder") if m["id"] > before_id and m["role"] == "user"), None),
+        what="sent inline image with draft text",
+    )
+    assert sent["text"] == "Look at this screenshot"
+    assert [f["name"] for f in sent["files"]] == ["second.png"]
+    wait_for(lambda: not (app.thread("builder").get("draft_attachments") or []), what="inline attachments cleared")
+    assert app.thread("builder")["draft"] == ""
+    wait_for(lambda: app.element("composer.attachments") is None, what="inline strip hidden after send")
+
+    # An inline pasted image can also be sent without any accompanying text.
+    before_solo = sent["id"]
+    app.post("/composer/paste", {"agent": "builder", "name": "solo.png", "mime": "image/png", "base64": base64.b64encode(coral_png).decode()})
+    wait_for(
+        lambda: (items := app.thread("builder").get("draft_attachments") or [])
+        and len(items) == 1
+        and items[0].get("file"),
+        what="solo image upload",
+    )
+    app.tap("composer.send")
+    solo = wait_for(
+        lambda: next((m for m in app.messages("builder") if m["id"] > before_solo and m["role"] == "user"), None),
+        what="sent image-only message",
+    )
+    assert solo["text"] == ""
+    assert [f["name"] for f in solo["files"]] == ["solo.png"]
+    wait_for(lambda: not (app.thread("builder").get("draft_attachments") or []), what="solo inline attachment cleared")
+
+
 def test_drive_mode(paired, fake):
     app = paired
     app.post("/navigate", {"route": "thread", "agent": "infra"})

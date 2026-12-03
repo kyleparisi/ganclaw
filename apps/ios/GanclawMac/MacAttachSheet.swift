@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Files to send, with an optional note. Files come from the open panel,
-/// drag and drop (onto the sheet or the thread), or a pasted image.
+/// drag and drop (onto the sheet or the thread), or pasted non-image files.
 struct MacAttachSheet: View {
     @Environment(AppStore.self) private var store
     @State private var showFiles = false

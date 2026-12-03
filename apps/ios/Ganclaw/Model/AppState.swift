@@ -65,6 +65,8 @@ struct ThreadState: Codable, Equatable {
     var loading = false
     var error: String?
     var draft = ""
+    /// Images staged inline in the composer, sent together with `draft`.
+    var draftAttachments: [PendingAttachment] = []
     /// The message the next send answers (set by "Ask about this run").
     var replyTo: Int64?
     /// Text streamed so far for replies still being written, by message ID.
@@ -76,6 +78,16 @@ struct ThreadState: Codable, Equatable {
     var pendingMessages: [AppMessage] = []
 
     func message(_ id: Int64) -> AppMessage? { messages.first { $0.id == id } }
+
+    var hasUploadingAttachments: Bool { draftAttachments.contains(where: \.uploading) }
+    var hasFailedAttachments: Bool { draftAttachments.contains { $0.error != nil } }
+
+    var canSend: Bool {
+        guard !sending, !hasUploadingAttachments, !hasFailedAttachments else { return false }
+        let hasText = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasAttachments = !draftAttachments.isEmpty && draftAttachments.allSatisfy { $0.file != nil }
+        return hasText || hasAttachments
+    }
 }
 
 struct PendingAttachment: Codable, Equatable, Identifiable {
@@ -248,6 +260,12 @@ struct AppState: Codable, Equatable {
         case pop
 
         case draft(String, String)
+        case draftAttachmentAdded(String, PendingAttachment)
+        case draftAttachmentRemoved(String, String)
+        case draftAttachmentUploaded(String, String, AppFile)
+        case draftAttachmentFailed(String, String, String)
+        case draftAttachmentRetrying(String, String)
+        case draftAttachmentsCleared(String, Set<String>)
         case replyTo(String, Int64?)
         case sending(String, Bool)
         case sent(AppMessage)
@@ -381,6 +399,25 @@ struct AppState: Codable, Equatable {
 
         case let .draft(a, text):
             threads[a, default: ThreadState()].draft = text
+        case let .draftAttachmentAdded(a, p):
+            threads[a, default: ThreadState()].draftAttachments.append(p)
+        case let .draftAttachmentRemoved(a, id):
+            threads[a]?.draftAttachments.removeAll { $0.id == id }
+        case let .draftAttachmentUploaded(a, id, f):
+            if let i = threads[a]?.draftAttachments.firstIndex(where: { $0.id == id }) {
+                threads[a]?.draftAttachments[i].file = f
+                threads[a]?.draftAttachments[i].error = nil
+            }
+        case let .draftAttachmentFailed(a, id, msg):
+            if let i = threads[a]?.draftAttachments.firstIndex(where: { $0.id == id }) {
+                threads[a]?.draftAttachments[i].error = msg
+            }
+        case let .draftAttachmentRetrying(a, id):
+            if let i = threads[a]?.draftAttachments.firstIndex(where: { $0.id == id }) {
+                threads[a]?.draftAttachments[i].error = nil
+            }
+        case let .draftAttachmentsCleared(a, ids):
+            threads[a]?.draftAttachments.removeAll { ids.contains($0.id) }
         case let .replyTo(a, id):
             threads[a, default: ThreadState()].replyTo = id
         case let .sending(a, on):

@@ -15,6 +15,8 @@ final class AppStore {
     @ObservationIgnored private var threadLoadGeneration: [String: Int] = [:]
     @ObservationIgnored private var runsEventGeneration = 0
     @ObservationIgnored private var attachmentData: [String: Data] = [:]
+    @ObservationIgnored private var draftAttachmentData: [String: Data] = [:]
+    @ObservationIgnored private var draftUploadTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private(set) var attachmentSession = UUID()
     private(set) var pendingDropLoads = 0
     @ObservationIgnored private var toastTask: Task<Void, Never>?
@@ -338,6 +340,9 @@ final class AppStore {
         client = nil
         platform.keychain.clear()
         attachmentData = [:]
+        for task in draftUploadTasks.values { task.cancel() }
+        draftUploadTasks = [:]
+        draftAttachmentData = [:]
         send(.unpaired(reason: reason == "" ? nil : reason))
     }
 
@@ -462,9 +467,18 @@ final class AppStore {
 
     func sendDraft(_ agent: String, voice: Bool = false) async {
         let t = state.thread(agent)
+        guard t.canSend else { return }
         let text = t.draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !t.sending else { return }
-        await sendMessage(agent, text: text, fileIDs: [], replyTo: t.replyTo, voice: voice)
+        let attachmentIDs = t.draftAttachments.map(\.id)
+        let fileIDs = t.draftAttachments.compactMap { $0.file?.id }
+        guard await sendMessage(agent, text: text, fileIDs: fileIDs, replyTo: t.replyTo, voice: voice) != nil else { return }
+        if !attachmentIDs.isEmpty {
+            for id in attachmentIDs {
+                draftUploadTasks.removeValue(forKey: id)?.cancel()
+                draftAttachmentData.removeValue(forKey: id)
+            }
+            send(.draftAttachmentsCleared(agent, Set(attachmentIDs)))
+        }
     }
 
     @discardableResult
@@ -493,6 +507,58 @@ final class AppStore {
 
     func reset(_ agent: String) async {
         do { try await client?.reset(agent: agent) } catch { fail(error) }
+    }
+
+    // MARK: Inline composer attachments
+
+    func draftAttachmentData(for id: String) -> Data? { draftAttachmentData[id] }
+
+    func addDraftAttachment(agent: String, name: String, mime: String, data: Data) {
+        guard client != nil else { return }
+        let id = UUID().uuidString
+        draftAttachmentData[id] = data
+        send(.draftAttachmentAdded(agent, PendingAttachment(id: id, name: name, mime: mime, size: Int64(data.count))))
+        startDraftUpload(agent: agent, id: id, name: name, mime: mime, data: data)
+    }
+
+    func retryDraftAttachment(agent: String, id: String) {
+        guard let item = state.thread(agent).draftAttachments.first(where: { $0.id == id }),
+              item.error != nil,
+              let data = draftAttachmentData[id] else { return }
+        send(.draftAttachmentRetrying(agent, id))
+        startDraftUpload(agent: agent, id: id, name: item.name, mime: item.mime, data: data)
+    }
+
+    func removeDraftAttachment(_ agent: String, id: String) {
+        draftUploadTasks.removeValue(forKey: id)?.cancel()
+        draftAttachmentData.removeValue(forKey: id)
+        send(.draftAttachmentRemoved(agent, id))
+    }
+
+    private func startDraftUpload(agent: String, id: String, name: String, mime: String, data: Data) {
+        guard let client else { return }
+        draftUploadTasks[id]?.cancel()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let file = try await client.upload(agent: agent, name: name, mime: mime, data: data)
+                guard !Task.isCancelled,
+                      self.client?.baseURL == client.baseURL,
+                      self.client?.token == client.token,
+                      self.state.thread(agent).draftAttachments.contains(where: { $0.id == id }) else { return }
+                self.draftUploadTasks.removeValue(forKey: id)
+                self.send(.draftAttachmentUploaded(agent, id, file))
+            } catch {
+                guard !Task.isCancelled,
+                      self.client?.baseURL == client.baseURL,
+                      self.client?.token == client.token,
+                      self.state.thread(agent).draftAttachments.contains(where: { $0.id == id }) else { return }
+                self.draftUploadTasks.removeValue(forKey: id)
+                self.send(.draftAttachmentFailed(agent, id, self.describe(error)))
+                self.fail(error)
+            }
+        }
+        draftUploadTasks[id] = task
     }
 
     // MARK: Attachments

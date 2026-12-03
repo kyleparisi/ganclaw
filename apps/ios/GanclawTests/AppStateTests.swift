@@ -391,4 +391,46 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(AgentNames.initials("trader"), "TR")
         XCTAssertEqual(AgentNames.initials("log-checker"), "LC")
     }
+
+    func testDraftAttachmentsStageUploadFailRetryRemoveAndStayPerThread() {
+        var s = AppState()
+        let first = PendingAttachment(id: "a1", name: "pasted.png", mime: "image/png", size: 120)
+        let second = PendingAttachment(id: "a2", name: "pasted.jpg", mime: "image/jpeg", size: 240)
+        let uploaded = AppFile(id: "f1", name: "pasted.png", mime: "image/png", size: 120)
+
+        s.apply(.draft("support", "Look at this"))
+        s.apply(.draftAttachmentAdded("support", first))
+        XCTAssertFalse(s.attach.presented)
+        XCTAssertEqual(s.thread("support").draftAttachments, [first])
+        XCTAssertTrue(s.thread("sales").draftAttachments.isEmpty)
+        XCTAssertTrue(s.thread("support").hasUploadingAttachments)
+        XCTAssertFalse(s.thread("support").canSend, "sending waits until inline uploads finish")
+
+        s.apply(.draft("support", ""))
+        s.apply(.draftAttachmentUploaded("support", "a1", uploaded))
+        XCTAssertFalse(s.thread("support").hasUploadingAttachments)
+        XCTAssertTrue(s.thread("support").canSend, "an uploaded inline image can be sent with no text")
+
+        s.apply(.draftAttachmentAdded("support", second))
+        s.apply(.draftAttachmentFailed("support", "a2", "Upload failed"))
+        XCTAssertTrue(s.thread("support").hasFailedAttachments)
+        XCTAssertFalse(s.thread("support").canSend, "failed inline uploads block send until retried or removed")
+
+        s.apply(.draftAttachmentRetrying("support", "a2"))
+        XCTAssertFalse(s.thread("support").hasFailedAttachments)
+        XCTAssertTrue(s.thread("support").hasUploadingAttachments)
+        XCTAssertFalse(s.thread("support").canSend)
+
+        s.apply(.draftAttachmentRemoved("support", "a2"))
+        XCTAssertTrue(s.thread("support").canSend)
+
+        // Unrelated sends (.sent alone) must not wipe staged inline images.
+        s.apply(.sent(msg(10, "support", role: .user, text: "Approve")))
+        XCTAssertEqual(s.thread("support").draftAttachments.map(\.id), ["a1"])
+
+        // Clearing only the sent IDs keeps any attachment pasted mid-send.
+        s.apply(.draftAttachmentAdded("support", second))
+        s.apply(.draftAttachmentsCleared("support", ["a1"]))
+        XCTAssertEqual(s.thread("support").draftAttachments.map(\.id), ["a2"])
+    }
 }

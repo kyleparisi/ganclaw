@@ -2,8 +2,8 @@ import AppKit
 import SwiftUI
 
 /// The message box: an NSTextView that grows to six lines, sends on
-/// Return (⇧Return or ⌥Return for a new line), and routes pasted images
-/// into the attachment flow.
+/// Return (⇧Return or ⌥Return for a new line), and forwards pasted images
+/// to be staged inline above the text box (and pasted files to the thread).
 ///
 /// `focusRequest` focuses it whenever the value changes (on appear, after
 /// choosing Reply); `focused` reports what AppKit did.
