@@ -11,8 +11,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kyleparisi/ganclaw/internal/followup"
 	"github.com/kyleparisi/ganclaw/internal/logx"
@@ -57,7 +59,11 @@ type Server struct {
 	Logger *slog.Logger
 }
 
-const maxBody = 1 << 20
+const (
+	maxBody               = 1 << 20
+	maxMessageTextBytes   = 16 << 10
+	maxMessagesTotalBytes = 128 << 10
+)
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -67,6 +73,7 @@ func (s *Server) Handler() http.Handler {
 	openitems.Register(mux, "/v1/open-items", s.Store)
 	mux.HandleFunc("GET /v1/tasks", s.handleTasks)
 	mux.HandleFunc("GET /v1/tasks/{id}", s.handleTasks)
+	mux.HandleFunc("GET /v1/messages", s.handleMessages)
 	mux.HandleFunc("POST /v1/followups", s.handleScheduleFollowup)
 	mux.HandleFunc("GET /v1/followups", s.handleListFollowups)
 	mux.HandleFunc("DELETE /v1/followups/{id}", s.handleCancelFollowup)
@@ -380,6 +387,77 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, TasksResponse{Tasks: tasks})
+}
+
+func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
+	if s.Store == nil {
+		writeErr(w, Errorf(CodeUnavailable, "message history unavailable"))
+		return
+	}
+	agent := strings.TrimSpace(r.URL.Query().Get("agent"))
+	if strings.Contains(agent, ":") {
+		writeErr(w, Errorf(CodeBadRequest, "agent must be a bare agent name"))
+		return
+	}
+	limit := 1
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > store.MaxRecentAppMessages {
+			writeErr(w, Errorf(CodeBadRequest, "limit must be an integer between 1 and %d", store.MaxRecentAppMessages))
+			return
+		}
+		limit = n
+	}
+	msgs, err := s.Store.RecentAppMessages(r.Context(), agent, limit)
+	if err != nil {
+		writeErr(w, Errorf(CodeFailed, "message lookup failed"))
+		return
+	}
+	if msgs == nil {
+		msgs = []store.AppMessage{}
+	}
+	msgs, truncated := boundMessages(msgs, maxMessageTextBytes, maxMessagesTotalBytes)
+	writeJSON(w, http.StatusOK, MessagesResponse{Messages: msgs, Truncated: truncated})
+}
+
+// boundMessages caps individual message text and total response text bytes so
+// large histories stay well within maxBody and agent context limits. Input and
+// output are ordered oldest first; newest messages take priority if totalBytes
+// is exceeded.
+func boundMessages(msgs []store.AppMessage, maxPerMessage, maxTotal int) ([]store.AppMessage, bool) {
+	if len(msgs) == 0 {
+		return msgs, false
+	}
+	const suffix = "\n… [truncated]"
+	truncated := false
+	total := 0
+	keepFrom := len(msgs)
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if len(msgs[i].Text) > maxPerMessage {
+			msgs[i].Text = truncateUTF8Bytes(msgs[i].Text, maxPerMessage) + suffix
+			truncated = true
+		}
+		// Always keep the newest message even if its truncated text plus suffix
+		// slightly exceeds maxTotal.
+		if keepFrom < len(msgs) && total+len(msgs[i].Text) > maxTotal {
+			truncated = true
+			break
+		}
+		total += len(msgs[i].Text)
+		keepFrom = i
+	}
+	return msgs[keepFrom:], truncated
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func (s *Server) handleScheduleFollowup(w http.ResponseWriter, r *http.Request) {

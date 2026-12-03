@@ -35,9 +35,10 @@ every agent. Idle, it uses about 20 MB.
   browser) is given to every agent, and ganclaw adds its own tools so agents
   can message people (`send_message`), ask another agent (`ask_agent`), run a
   read-only cross-model code review on a pinned provider (`cross_review`), hand
-  work to one (`hand_off`), see who's available (`list_agents`), and schedule
-  persisted one-shot checkbacks (`schedule_followup`, `list_followups`,
-  `cancel_followup`) when waiting on CI, builds, or external work.
+  work to one (`hand_off`), see who's available (`list_agents`), read recent
+  app messages (`last_message`), and schedule persisted one-shot checkbacks
+  (`schedule_followup`, `list_followups`, `cancel_followup`) when waiting on
+  CI, builds, or external work.
 - **A local API and CLI** for schedulers and scripts (cron, systemd timers,
   [Dagu](https://github.com/dagu-org/dagu), …): send a message or run an agent,
   optionally delivering its reply to a chat. Idempotency keys make retries
@@ -264,6 +265,7 @@ service user and root are refused (checked with `SO_PEERCRED`).
 | `POST /v1/run` | `{agent, prompt, to?, via?, session?, timeout_seconds?, quiet?, heartbeat?, async?, source?, provider?, read_only?, label?, idempotency_key?}` |
 | `GET /v1/tasks/{id}` | persisted background task status |
 | `GET /v1/tasks?agent=support` | latest 50 tasks, optional agent filter |
+| `GET /v1/messages?agent=support&limit=1` | recent app conversation messages (oldest first; default 1, max 50), optional agent filter |
 | `POST /v1/followups` | `{agent, to, via?, session?, prompt, delay_seconds, quiet?, idempotency_key?}` → schedule a one-shot delayed checkback |
 | `GET /v1/followups?agent=support&all=true` | list pending follow-ups (or recent history when `all=true`) |
 | `DELETE /v1/followups/{id}` | cancel a pending follow-up |
@@ -278,7 +280,9 @@ Errors are `{"ok": false, "error": {"code", "message"}}` with stable codes
 
 Asynchronous runs (including MCP `hand_off`) return `task_id` alongside the
 existing `queued` and `target` fields. MCP `task_status` accepts `task_id`, or
-an optional `agent` filter when discovering recent tasks. These local tools
+an optional `agent` filter when discovering recent tasks. MCP `last_message`
+reads recent finalized app conversation messages (default 1, max 50, optionally
+filtered by `agent`; Telegram history is not stored locally). These local tools
 share the socket's trust boundary; they are not isolated per agent.
 
 Task records contain an ID, agent, state, timestamps and a fixed activity

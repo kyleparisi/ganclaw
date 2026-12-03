@@ -233,6 +233,11 @@ type TasksResponse struct {
 	Tasks []store.Task `json:"tasks"`
 }
 
+type MessagesResponse struct {
+	Messages  []store.AppMessage `json:"messages"`
+	Truncated bool               `json:"truncated,omitempty"`
+}
+
 // FollowupRequest schedules a one-shot delayed checkback for an agent.
 type FollowupRequest struct {
 	Agent          string `json:"agent"`

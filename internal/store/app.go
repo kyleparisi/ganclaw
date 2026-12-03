@@ -357,6 +357,44 @@ func (s *Store) AppMessages(ctx context.Context, thread string, before int64, li
 	return msgs, nil
 }
 
+// MaxRecentAppMessages caps how many messages RecentAppMessages returns.
+const MaxRecentAppMessages = 50
+
+// RecentAppMessages returns up to limit newest finalized, non-quiet conversation
+// messages, ordered oldest first by message ID (creation order). An empty thread
+// matches all non-task threads. Scheduled job runs, private task mirrors, quiet
+// system notices, and in-progress streaming placeholders are excluded.
+func (s *Store) RecentAppMessages(ctx context.Context, thread string, limit int) ([]AppMessage, error) {
+	if limit <= 0 {
+		limit = 1
+	} else if limit > MaxRecentAppMessages {
+		limit = MaxRecentAppMessages
+	}
+	q := `SELECT ` + msgCols + ` FROM app_messages WHERE thread NOT LIKE 'task:%' AND ` + conversation + ` AND quiet = 0 AND status != '` + StatusStreaming + `'`
+	var args []any
+	if thread != "" {
+		q += ` AND thread = ?`
+		args = append(args, thread)
+	}
+	q += ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	msgs, err := scanMessages(rows)
+	if err != nil {
+		return nil, err
+	}
+	if msgs == nil {
+		return []AppMessage{}, nil
+	}
+	for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
+		msgs[i], msgs[j] = msgs[j], msgs[i]
+	}
+	return msgs, nil
+}
+
 // LastAppMessages returns the newest non-quiet message of every thread, keyed
 // by thread.
 func (s *Store) LastAppMessages(ctx context.Context) (map[string]AppMessage, error) {

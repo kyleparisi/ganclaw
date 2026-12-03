@@ -50,7 +50,7 @@ func TestTools(t *testing.T) {
 		for _, tl := range res.Tools {
 			names = append(names, tl.Name)
 		}
-		assert.ElementsMatch(t, []string{"list_agents", "send_message", "ask_agent", "cross_review", "hand_off", "task_status", "list_open_items", "save_open_item", "schedule_followup", "list_followups", "cancel_followup"}, names)
+		assert.ElementsMatch(t, []string{"list_agents", "send_message", "ask_agent", "cross_review", "hand_off", "task_status", "last_message", "list_open_items", "save_open_item", "schedule_followup", "list_followups", "cancel_followup"}, names)
 	})
 
 	t.Run("send_message sends through the API", func(t *testing.T) {
@@ -198,6 +198,110 @@ func TestTaskStatus(t *testing.T) {
 		}})
 		_, isErr := call(t, cs, "task_status", map[string]any{"task_id": "task-1"})
 		assert.False(t, isErr)
+	})
+}
+
+func TestLastMessage(t *testing.T) {
+	subject := connect
+
+	t.Run("Defaults count to 1 and forwards optional agent and count", func(t *testing.T) {
+		type callRec struct {
+			agent string
+			limit int
+		}
+		var calls []callRec
+		cs := subject(t, Deps{Messages: func(_ context.Context, agent string, limit int) (api.MessagesResponse, error) {
+			calls = append(calls, callRec{agent: agent, limit: limit})
+			return api.MessagesResponse{Messages: []store.AppMessage{{ID: 7, Thread: "support", Role: store.RoleAgent, Text: "all green"}}}, nil
+		}})
+
+		out, isErr := call(t, cs, "last_message", map[string]any{})
+		assert.False(t, isErr)
+		assert.Len(t, out["messages"], 1)
+
+		_, isErr = call(t, cs, "last_message", map[string]any{"agent": " support ", "count": 5})
+		assert.False(t, isErr)
+
+		assert.Equal(t, []callRec{
+			{agent: "", limit: 1},
+			{agent: "support", limit: 5},
+		}, calls)
+	})
+
+	t.Run("Rejects invalid counts", func(t *testing.T) {
+		cs := subject(t, Deps{Messages: func(context.Context, string, int) (api.MessagesResponse, error) {
+			t.Fatal("invalid request must not reach the gateway")
+			return api.MessagesResponse{}, nil
+		}})
+
+		_, isErrZero := call(t, cs, "last_message", map[string]any{"count": 0})
+		_, isErrNull := call(t, cs, "last_message", map[string]any{"count": nil})
+		_, isErrNeg := call(t, cs, "last_message", map[string]any{"count": -1})
+		_, isErrMax := call(t, cs, "last_message", map[string]any{"count": store.MaxRecentAppMessages + 1})
+
+		assert.True(t, isErrZero)
+		assert.True(t, isErrNull)
+		assert.True(t, isErrNeg)
+		assert.True(t, isErrMax)
+	})
+
+	t.Run("Rejects colon-delimited agent names", func(t *testing.T) {
+		cs := subject(t, Deps{Messages: func(context.Context, string, int) (api.MessagesResponse, error) {
+			t.Fatal("invalid request must not reach the gateway")
+			return api.MessagesResponse{}, nil
+		}})
+
+		_, isErrTask := call(t, cs, "last_message", map[string]any{"agent": "task:abc"})
+		_, isErrAddr := call(t, cs, "last_message", map[string]any{"agent": "app:support"})
+
+		assert.True(t, isErrTask)
+		assert.True(t, isErrAddr)
+	})
+
+	t.Run("Returns a tool error when message history is unavailable", func(t *testing.T) {
+		cs := subject(t, Deps{})
+
+		_, isErr := call(t, cs, "last_message", map[string]any{})
+		assert.True(t, isErr)
+	})
+
+	t.Run("Normalizes nil message slices to empty arrays", func(t *testing.T) {
+		cs := subject(t, Deps{Messages: func(context.Context, string, int) (api.MessagesResponse, error) {
+			return api.MessagesResponse{}, nil
+		}})
+
+		out, isErr := call(t, cs, "last_message", map[string]any{})
+		assert.False(t, isErr)
+		msgs, ok := out["messages"].([]any)
+		require.True(t, ok)
+		assert.Empty(t, msgs)
+	})
+
+	t.Run("Advertises read-only hint and optional agent and count schema", func(t *testing.T) {
+		cs := subject(t, Deps{})
+		res, err := cs.ListTools(context.Background(), nil)
+		require.NoError(t, err)
+
+		var found *mcp.Tool
+		for _, tl := range res.Tools {
+			if tl.Name == "last_message" {
+				found = tl
+				break
+			}
+		}
+		require.NotNil(t, found)
+		require.NotNil(t, found.Annotations)
+		assert.True(t, found.Annotations.ReadOnlyHint)
+
+		b, err := json.Marshal(found.InputSchema)
+		require.NoError(t, err)
+		var schema map[string]any
+		require.NoError(t, json.Unmarshal(b, &schema))
+		assert.Empty(t, schema["required"])
+		props, ok := schema["properties"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "string", props["agent"].(map[string]any)["type"])
+		assert.Equal(t, "integer", props["count"].(map[string]any)["type"])
 	})
 }
 

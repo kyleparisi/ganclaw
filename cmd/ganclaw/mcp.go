@@ -25,6 +25,7 @@ func cmdMCP(ctx context.Context, args []string) error {
 		Run:              c.Run,
 		Agents:           c.Agents,
 		Tasks:            c.Tasks,
+		Messages:         c.Messages,
 		OpenItems:        c.OpenItems,
 		OpenItem:         c.OpenItem,
 		SaveOpenItem:     c.SaveOpenItem,
