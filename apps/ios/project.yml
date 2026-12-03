@@ -66,6 +66,7 @@ targets:
           - RootView.swift
           - AttachSheet.swift
           - ThreadView.swift
+          - DriveView.swift
       - path: Ganclaw/Assets.xcassets
       - path: GanclawMac
     preBuildScripts:
@@ -92,10 +93,14 @@ targets:
     type: bundle.unit-test
     platform: macOS
     sources:
+      - path: Ganclaw/Model
+        excludes:
+          - AppStore.swift
       - path: Ganclaw/Platform/PasteboardClient.swift
       - path: Ganclaw/Platform/PastedImage.swift
       - path: Ganclaw/Platform/Live/MacPasteboard.swift
       - path: GanclawMac/MacComposerField.swift
+      - path: GanclawMac/MacDriveCopy.swift
       - path: GanclawMac/MacDropImporter.swift
       - path: GanclawMac/MacPastedFiles.swift
       - path: GanclawMacTests

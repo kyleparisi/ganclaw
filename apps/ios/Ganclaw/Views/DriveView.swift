@@ -115,6 +115,7 @@ struct DriveView: View {
                 .background(d.shortAnswers ? Theme.Drive.chip : Theme.Drive.surface, in: Capsule())
                 .foregroundStyle(d.shortAnswers ? Theme.amber : Theme.Drive.muted)
             }
+            .buttonStyle(.plain)
             .accessibilityAddTraits(d.shortAnswers ? .isSelected : [])
         }
     }
@@ -167,6 +168,7 @@ struct DriveView: View {
                 .overlay(Circle().stroke(d.muted ? Theme.amber : Color(hex: 0x3A3C42), lineWidth: 2))
                 .foregroundStyle(d.muted ? Theme.amber : Theme.Drive.fg)
             }
+            .buttonStyle(.plain)
             .accessibilityLabel(d.muted ? "Resume listening" : "Pause listening")
             .accessibilityValue(d.muted ? "paused" : "listening")
             Spacer()
@@ -185,6 +187,7 @@ struct DriveView: View {
             .overlay(Circle().stroke(Theme.Drive.line))
             .foregroundStyle(enabled ? Theme.Drive.fg : Theme.Drive.muted)
         }
+        .buttonStyle(.plain)
         .disabled(!enabled)
         .accessibilityLabel(title == "Repeat" ? "Repeat last answer" : title == "Stop" ? "Stop speaking" : "Exit drive mode")
     }

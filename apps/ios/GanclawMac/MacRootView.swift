@@ -38,9 +38,8 @@ struct MacRootView: View {
         .animation(.easeOut(duration: 0.2), value: s.banner)
         .sheet(isPresented: Binding(get: { store.state.drive.active }, set: { if !$0 { store.exitDrive() } })) {
             // Presented views don't inherit the environment on the Mac.
-            DriveView()
+            MacDriveView()
                 .environment(store)
-                .frame(width: 440, height: 720)
         }
         .sheet(isPresented: Binding(get: { store.state.attach.presented }, set: { if !$0 { store.send(.attachClose) } })) {
             MacAttachSheet()
