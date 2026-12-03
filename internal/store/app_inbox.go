@@ -7,14 +7,15 @@ import (
 
 // AppInboxEntry is a user message waiting to be handed to an agent.
 type AppInboxEntry struct {
-	ID      int64
-	Thread  string
-	Prompt  string
-	FileIDs []string
+	ID        int64
+	Thread    string
+	Prompt    string
+	FileIDs   []string
+	DriveMode bool
 }
 
 // AddAppInboxMessage records the visible message and its pending input atomically.
-func (s *Store) AddAppInboxMessage(ctx context.Context, m AppMessage, prompt string, fileIDs []string) (AppMessage, error) {
+func (s *Store) AddAppInboxMessage(ctx context.Context, m AppMessage, prompt string, fileIDs []string, driveMode bool) (AppMessage, error) {
 	files, actions, err := encodeLists(m)
 	if err != nil {
 		return m, err
@@ -40,7 +41,11 @@ func (s *Store) AddAppInboxMessage(ctx context.Context, m AppMessage, prompt str
 	if err != nil {
 		return m, err
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO app_inbox (message_id, thread, prompt, file_ids) VALUES (?, ?, ?, ?)`, id, m.Thread, prompt, string(ids)); err != nil {
+	drive := 0
+	if driveMode {
+		drive = 1
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO app_inbox (message_id, thread, prompt, file_ids, drive_mode) VALUES (?, ?, ?, ?, ?)`, id, m.Thread, prompt, string(ids), drive); err != nil {
 		return m, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -50,7 +55,7 @@ func (s *Store) AddAppInboxMessage(ctx context.Context, m AppMessage, prompt str
 }
 
 func (s *Store) AppInbox(ctx context.Context) ([]AppInboxEntry, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT message_id, thread, prompt, file_ids FROM app_inbox ORDER BY message_id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT message_id, thread, prompt, file_ids, drive_mode FROM app_inbox ORDER BY message_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -59,12 +64,14 @@ func (s *Store) AppInbox(ctx context.Context) ([]AppInboxEntry, error) {
 	for rows.Next() {
 		var e AppInboxEntry
 		var ids string
-		if err := rows.Scan(&e.ID, &e.Thread, &e.Prompt, &ids); err != nil {
+		var drive int
+		if err := rows.Scan(&e.ID, &e.Thread, &e.Prompt, &ids, &drive); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(ids), &e.FileIDs); err != nil {
 			return nil, err
 		}
+		e.DriveMode = drive != 0
 		entries = append(entries, e)
 	}
 	return entries, rows.Err()

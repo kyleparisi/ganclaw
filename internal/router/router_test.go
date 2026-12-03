@@ -934,3 +934,177 @@ func TestQueuedBatchSurvivesAttachmentFailure(t *testing.T) {
 	assert.Contains(t, answer, "Message 1 attachment could not be retrieved")
 	assert.Contains(t, answer, "also do this")
 }
+
+func TestMessageProviderAndSettingsOverrides(t *testing.T) {
+	subject := New
+
+	t.Run("Turn-level PreferProvider and Settings override agent defaults for that turn only", func(t *testing.T) {
+		out := newReplies()
+		agents := testAgents()
+		a := agents["assistant"]
+		a.Settings = provider.Settings{
+			CodexModel:     "gpt-5.4",
+			CodexSandbox:   "workspace-write",
+			ClaudeModel:    "opus",
+			PermissionMode: "acceptEdits",
+		}
+		agents["assistant"] = a
+
+		var seen []provider.Request
+		ctx, cancel := context.WithCancel(context.Background())
+		r := subject(ctx, Config{
+			Agents: agents,
+			Store:  store.NewTestStore(t),
+			Run: func(ctx context.Context, sessions provider.Sessions, req provider.Request) (string, provider.Result, error) {
+				seen = append(seen, req)
+				return "claude", provider.Result{Text: "ok"}, nil
+			},
+		})
+		t.Cleanup(func() { cancel(); r.Wait() })
+
+		driveMsg := out.msg("app:assistant", "quick question")
+		driveMsg.PreferProvider = "claude"
+		driveMsg.Settings = provider.Settings{ClaudeModel: "haiku", CodexModel: "gpt-5.4-mini"}
+		require.True(t, r.Submit(driveMsg))
+		assert.Equal(t, "ok", out.next(t))
+
+		normalMsg := out.msg("app:assistant", "deep task")
+		require.True(t, r.Submit(normalMsg))
+		assert.Equal(t, "ok", out.next(t))
+
+		require.Len(t, seen, 2)
+		assert.Equal(t, "claude", seen[0].PreferProvider)
+		assert.Equal(t, provider.Settings{
+			CodexModel:     "gpt-5.4-mini",
+			CodexSandbox:   "workspace-write",
+			ClaudeModel:    "haiku",
+			PermissionMode: "acceptEdits",
+		}, seen[0].Settings)
+		assert.Empty(t, seen[1].PreferProvider)
+		assert.Equal(t, a.Settings, seen[1].Settings)
+	})
+
+	t.Run("ReadOnly still enforces plan and NoMCP over message settings", func(t *testing.T) {
+		out := newReplies()
+		var got provider.Request
+		ctx, cancel := context.WithCancel(context.Background())
+		r := subject(ctx, Config{
+			Agents: testAgents(),
+			Store:  store.NewTestStore(t),
+			Run: func(ctx context.Context, sessions provider.Sessions, req provider.Request) (string, provider.Result, error) {
+				got = req
+				return "claude", provider.Result{Text: "ok"}, nil
+			},
+		})
+		t.Cleanup(func() { cancel(); r.Wait() })
+
+		m := out.msg("job:assistant:review:1", "review")
+		m.ReadOnly = true
+		m.Settings = provider.Settings{CodexSandbox: "danger-full-access", PermissionMode: "bypassPermissions", ClaudeModel: "haiku"}
+		require.True(t, r.Submit(m))
+		assert.Equal(t, "ok", out.next(t))
+
+		assert.Equal(t, "read-only", got.Settings.CodexSandbox)
+		assert.Equal(t, "plan", got.Settings.PermissionMode)
+		assert.Equal(t, "plan", got.Settings.AntigravityMode)
+		assert.True(t, got.Settings.NoMCP)
+		assert.Equal(t, "haiku", got.Settings.ClaudeModel)
+	})
+
+	t.Run("Messages with different overrides are not batched together", func(t *testing.T) {
+		out := newReplies()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var seen []provider.Request
+		ctx, cancel := context.WithCancel(context.Background())
+		r := subject(ctx, Config{
+			Agents: testAgents(),
+			Store:  store.NewTestStore(t),
+			Run: func(ctx context.Context, sessions provider.Sessions, req provider.Request) (string, provider.Result, error) {
+				seen = append(seen, req)
+				if req.Prompt == "blocker" {
+					close(started)
+					<-release
+				}
+				return "codex", provider.Result{Text: req.Prompt}, nil
+			},
+		})
+		t.Cleanup(func() { cancel(); r.Wait() })
+
+		blocker := out.msg("app:assistant", "blocker")
+		blocker.Batch = true
+		require.True(t, r.Submit(blocker))
+		<-started
+
+		drive1 := out.msg("app:assistant", "drive one")
+		drive1.Batch = true
+		drive1.PreferProvider = "claude"
+		drive1.Settings = provider.Settings{ClaudeModel: "haiku"}
+
+		drive2 := out.msg("app:assistant", "drive two")
+		drive2.Batch = true
+		drive2.PreferProvider = "claude"
+		drive2.Settings = provider.Settings{ClaudeModel: "haiku"}
+
+		normal := out.msg("app:assistant", "normal typed")
+		normal.Batch = true
+
+		require.True(t, r.Submit(drive1))
+		require.True(t, r.Submit(drive2))
+		require.True(t, r.Submit(normal))
+		close(release)
+
+		assert.Equal(t, "blocker", out.next(t))
+		batchedDrive := out.next(t)
+		assert.Contains(t, batchedDrive, "Message 1:\ndrive one")
+		assert.Contains(t, batchedDrive, "Message 2:\ndrive two")
+		assert.Equal(t, "normal typed", out.next(t))
+
+		require.Len(t, seen, 3)
+		assert.Equal(t, "claude", seen[1].PreferProvider)
+		assert.Equal(t, "haiku", seen[1].Settings.ClaudeModel)
+		assert.Empty(t, seen[2].PreferProvider)
+		assert.Empty(t, seen[2].Settings.ClaudeModel)
+	})
+
+	t.Run("Messages with matching empty overrides still batch together", func(t *testing.T) {
+		out := newReplies()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var seen []provider.Request
+		ctx, cancel := context.WithCancel(context.Background())
+		r := subject(ctx, Config{
+			Agents: testAgents(),
+			Store:  store.NewTestStore(t),
+			Run: func(ctx context.Context, sessions provider.Sessions, req provider.Request) (string, provider.Result, error) {
+				seen = append(seen, req)
+				if req.Prompt == "blocker" {
+					close(started)
+					<-release
+				}
+				return "codex", provider.Result{Text: req.Prompt}, nil
+			},
+		})
+		t.Cleanup(func() { cancel(); r.Wait() })
+
+		blocker := out.msg("app:assistant", "blocker")
+		blocker.Batch = true
+		require.True(t, r.Submit(blocker))
+		<-started
+
+		m1 := out.msg("app:assistant", "drive without override")
+		m1.Batch = true
+		m2 := out.msg("app:assistant", "typed follow-up")
+		m2.Batch = true
+
+		require.True(t, r.Submit(m1))
+		require.True(t, r.Submit(m2))
+		close(release)
+
+		assert.Equal(t, "blocker", out.next(t))
+		batched := out.next(t)
+		assert.Contains(t, batched, "Message 1:\ndrive without override")
+		assert.Contains(t, batched, "Message 2:\ntyped follow-up")
+		require.Len(t, seen, 2)
+	})
+}

@@ -54,6 +54,16 @@ workspace = "/srv/agents/assistant"
 # Files read from the workspace to build the system prompt (missing ones
 # are skipped). Default:
 # instruction_files = ["IDENTITY.md", "SOUL.md", "USER.md", "AGENTS.md", "TOOLS.md", "MEMORY.md"]
+# Optional per-agent overrides:
+# codex_model = ""
+# claude_model = ""
+# antigravity_model = ""
+# Optional per-agent Drive Mode overrides (override [app.drive] for conversational
+# Drive Mode turns only; background hand_off/ask_agent/jobs keep normal settings):
+# drive_provider = "claude"
+# drive_claude_model = "haiku"
+# drive_codex_model = "gpt-5.4-mini"
+# drive_antigravity_model = ""
 
 [[telegram]]
 name = "assistant"
@@ -71,6 +81,21 @@ allow_users = [123456789]
 # public_url = "https://ganclaw.example.com"
 # tls_cert = "/etc/ganclaw/tls/fullchain.pem"
 # tls_key = "/etc/ganclaw/tls/privkey.pem"
+#
+# Optional: use a faster/cheaper provider or model for conversational Drive Mode
+# turns while background work (hand_off, ask_agent, scheduled jobs) and regular
+# chat keep the agent's normal settings. If provider is set, it is tried first
+# and falls back to the remaining configured providers if unavailable. Note that
+# each provider keeps its own session history, so choosing a different provider
+# for Drive Mode gives it separate memory from typed chat; override only the
+# model on your primary provider to share conversation history. When overriding
+# a model on the same provider used for regular chat, also configure the
+# provider's normal model (or per-agent *_model) so regular turns switch back.
+# [app.drive]
+# provider = "claude"
+# claude_model = "haiku"
+# codex_model = "gpt-5.4-mini"
+# antigravity_model = ""
 
 # Health alerts from `ganclaw check` (see deploy/ganclaw-check.timer).
 # Uses no AI: provider status, bot polling and HTTP probes only.

@@ -36,6 +36,9 @@ type Request struct {
 	Settings Settings
 	// Provider, if non-empty, pins this turn to that configured provider with no fallback.
 	Provider string
+	// PreferProvider, if non-empty (and Provider is empty), tries this configured
+	// provider first while keeping fallback to the remaining providers if unavailable.
+	PreferProvider string
 }
 
 // Settings are per-agent provider options. Zero values mean the provider's
@@ -49,6 +52,34 @@ type Settings struct {
 	PermissionMode   string // claude --permission-mode
 	// NoMCP disables MCP servers for this turn (e.g. read-only reviews).
 	NoMCP bool
+}
+
+// WithOverrides returns a copy of s with any non-zero fields from overrides applied.
+// Callers that enforce read-only restrictions (e.g. router.process) must apply
+// those after layering turn-level overrides.
+func (s Settings) WithOverrides(overrides Settings) Settings {
+	if overrides.CodexModel != "" {
+		s.CodexModel = overrides.CodexModel
+	}
+	if overrides.CodexSandbox != "" {
+		s.CodexSandbox = overrides.CodexSandbox
+	}
+	if overrides.AntigravityModel != "" {
+		s.AntigravityModel = overrides.AntigravityModel
+	}
+	if overrides.AntigravityMode != "" {
+		s.AntigravityMode = overrides.AntigravityMode
+	}
+	if overrides.ClaudeModel != "" {
+		s.ClaudeModel = overrides.ClaudeModel
+	}
+	if overrides.PermissionMode != "" {
+		s.PermissionMode = overrides.PermissionMode
+	}
+	if overrides.NoMCP {
+		s.NoMCP = true
+	}
+	return s
 }
 
 // Attachment kinds.

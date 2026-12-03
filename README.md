@@ -191,7 +191,7 @@ sections:
 |---|---|
 | top level | `state_dir`, provider order, turn timeout, attachment retention, API socket |
 | `[codex]`, `[claude]` | binaries, state directories, default model, sandbox / permission mode, web search |
-| `[[agents]]` | name, workspace, instruction files, and optional per-agent `codex_model`, `sandbox`, `claude_model`, `permission_mode` |
+| `[[agents]]` | name, workspace, instruction files, and optional per-agent `codex_model`, `sandbox`, `claude_model`, `permission_mode`, `antigravity_model`, `antigravity_mode`, and Drive Mode overrides (`drive_provider`, `drive_codex_model`, `drive_claude_model`, `drive_antigravity_model`) |
 | `[[telegram]]` | bot name, agent, `token_env` (the environment variable holding its token), `allow_users` |
 | `[[contacts]]` | names for people, so scripts say `--to alex` instead of chat IDs |
 | `[[mcp_servers]]` | MCP servers given to every agent, with an optional `description` added to agents' instructions |
@@ -318,6 +318,37 @@ and stripped from agent subprocesses), and `voice_id`. `model` defaults to
 tier. When `[tts]` is omitted, TTS is disabled and native clients use on-device
 speech with no extra requests; when enabled, clients automatically fall back
 silently to on-device speech if offline, timed out, or out of quota.
+
+### Drive Mode model and provider overrides
+
+You can configure a faster, lower-cost provider or model for conversational
+Drive Mode turns while keeping higher-tier models for background work
+(`hand_off`, `ask_agent`, scheduled jobs, follow-ups) and regular chat:
+
+```toml
+[app.drive]
+provider = "claude"            # optional; preferred first with fallback to remaining providers
+claude_model = "haiku"
+codex_model = "gpt-5.4-mini"
+antigravity_model = ""
+```
+
+Any `[[agents]]` entry can override the `[app.drive]` defaults with
+`drive_provider`, `drive_claude_model`, `drive_codex_model`, and
+`drive_antigravity_model`. Overrides apply only to conversational Drive Mode
+turns (`drive_mode` or `voice` requests on `/app/v1/threads/{agent}/messages`),
+not to background workers spawned by Drive Mode via `hand_off`. If `provider`
+or `drive_provider` is configured, it must be listed in `providers`; ganclaw
+tries it first and falls back to the remaining configured providers if it is
+unavailable or cooling down. Because each provider keeps its own session
+history, pointing `provider` or `drive_provider` at a different provider than
+regular chat means Drive Mode and typed chat will maintain separate
+conversation memory; if you want shared history across both modes, override
+only the model on your primary provider instead. When overriding a model on the
+same provider used for regular chat, also set the normal
+`[codex]`/`[claude]`/`[antigravity]` `model` (or per-agent `*_model`) so
+regular turns switch back explicitly after a Drive Mode turn (especially after
+a provider restart).
 
 ## Browser and other MCP servers
 
