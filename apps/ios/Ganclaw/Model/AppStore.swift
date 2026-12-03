@@ -25,6 +25,13 @@ final class AppStore {
     private struct Announcement { var thread: String; var id: Int64; var text: String }
     @ObservationIgnored private var announced: Set<Int64> = []
     @ObservationIgnored private var ttsTask: Task<Void, Never>?
+    private struct PrefetchedTTS {
+        let thread: String
+        let messageID: Int64
+        let text: String
+        let task: Task<Data, Error>
+    }
+    @ObservationIgnored private var prefetchedTTS: PrefetchedTTS?
     @ObservationIgnored private var speechGeneration = 0
     @ObservationIgnored private var ttsQuotaBackoffUntil: Date?
     /// Overridable in tests to drive server TTS synthesis deterministically.
@@ -81,6 +88,9 @@ final class AppStore {
     func setSpeechPreferences(_ preferences: SpeechPreferences) {
         if preferences.useServerTTS != state.speechPreferences.useServerTTS {
             ttsQuotaBackoffUntil = nil
+            if !preferences.useServerTTS {
+                cancelPrefetchedTTS()
+            }
         }
         send(.speechPreferences(preferences))
         platform.speech.savePreferences(preferences)
@@ -91,10 +101,16 @@ final class AppStore {
         platform.device.savePredictiveText(enabled)
     }
 
+    private func cancelPrefetchedTTS() {
+        prefetchedTTS?.task.cancel()
+        prefetchedTTS = nil
+    }
+
     func stopSpeaking() {
         speechGeneration += 1
         ttsTask?.cancel()
         ttsTask = nil
+        cancelPrefetchedTTS()
         platform.speech.stopSpeaking()
     }
 
@@ -120,7 +136,46 @@ final class AppStore {
         return true
     }
 
-    private func speak(_ text: String, preferServerTTS: Bool = true, done: @escaping () -> Void) {
+    private func ttsFetcher() -> ((String) async throws -> Data)? {
+        if let custom = synthesizeTTS { return custom }
+        if let client { return { try await client.synthesizeSpeech(text: $0) } }
+        return nil
+    }
+
+    private func prefetchDriveTTS(id: Int64, thread: String, text: String) {
+        if text.isEmpty {
+            if prefetchedTTS?.thread == thread, prefetchedTTS?.messageID == id {
+                cancelPrefetchedTTS()
+            }
+            return
+        }
+        let d = state.drive
+        guard d.active, thread == d.agent, id > d.askedAfter, d.lastQuestion != nil, d.lastAnswer == nil,
+              shouldUseServerTTS(preferServerTTS: true),
+              let fetcher = ttsFetcher() else { return }
+        let existing = state.thread(thread).message(id)
+            ?? (state.agent(thread)?.lastMessage?.id == id ? state.agent(thread)?.lastMessage : nil)
+        if let existing, !(existing.job ?? "").isEmpty {
+            return
+        }
+        guard let spoken = AppMessage.finalizedSpokenPrefix(in: text) else {
+            if prefetchedTTS?.thread == thread, prefetchedTTS?.messageID == id {
+                cancelPrefetchedTTS()
+            }
+            return
+        }
+        if let current = prefetchedTTS,
+           current.thread == thread,
+           current.messageID == id,
+           current.text == spoken {
+            return
+        }
+        cancelPrefetchedTTS()
+        let task = Task { try await fetcher(spoken) }
+        prefetchedTTS = PrefetchedTTS(thread: thread, messageID: id, text: spoken, task: task)
+    }
+
+    private func speak(_ text: String, thread: String? = nil, messageID: Int64? = nil, preferServerTTS: Bool = true, done: @escaping () -> Void) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             done()
@@ -132,6 +187,7 @@ final class AppStore {
         ttsTask = nil
 
         guard shouldUseServerTTS(preferServerTTS: preferServerTTS) else {
+            cancelPrefetchedTTS()
             platform.speech.speak(trimmed) { [weak self] in
                 guard let self, self.speechGeneration == gen else { return }
                 done()
@@ -139,15 +195,24 @@ final class AppStore {
             return
         }
 
+        let prefetched: Task<Data, Error>?
+        if let thread, let messageID,
+           let candidate = prefetchedTTS,
+           candidate.thread == thread,
+           candidate.messageID == messageID,
+           candidate.text == trimmed {
+            prefetched = candidate.task
+            prefetchedTTS = nil
+        } else {
+            prefetched = nil
+            cancelPrefetchedTTS()
+        }
+
         // Stop any earlier speech immediately while fetching the new clip.
         platform.speech.stopSpeaking()
 
-        let fetcher: (String) async throws -> Data
-        if let custom = synthesizeTTS {
-            fetcher = custom
-        } else if let client {
-            fetcher = { try await client.synthesizeSpeech(text: $0) }
-        } else {
+        let fetcher = ttsFetcher()
+        if prefetched == nil, fetcher == nil {
             platform.speech.speak(trimmed) { [weak self] in
                 guard let self, self.speechGeneration == gen else { return }
                 done()
@@ -158,7 +223,16 @@ final class AppStore {
         ttsTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let audio = try await fetcher(trimmed)
+                let audio: Data
+                if let prefetched {
+                    audio = try await withTaskCancellationHandler {
+                        try await prefetched.value
+                    } onCancel: {
+                        prefetched.cancel()
+                    }
+                } else {
+                    audio = try await fetcher!(trimmed)
+                }
                 guard !Task.isCancelled, self.speechGeneration == gen else { return }
                 self.ttsTask = nil
                 self.platform.speech.playAudio(audio) { [weak self] succeeded in
@@ -541,6 +615,7 @@ final class AppStore {
             return
         }
         let after = state.thread(agent).messages.last?.id ?? state.agent(agent)?.lastMessage?.id ?? 0
+        cancelPrefetchedTTS()
         send(.driveAsked(text, after: after))
         Task {
             if await sendMessage(agent, text: text, fileIDs: [], replyTo: nil, voice: d.shortAnswers, driveMode: true) == nil {
@@ -565,7 +640,7 @@ final class AppStore {
         let (spoken, details) = m.spokenPart
         let answer = spoken.isEmpty ? "Done." : spoken
         send(.driveAnswered(answer, details: details || !m.files.isEmpty || !m.actions.isEmpty))
-        speak(answer) { [weak self] in self?.spokeReply() }
+        speak(answer, thread: m.thread, messageID: m.id) { [weak self] in self?.spokeReply() }
         Task { await markRead(m.thread, through: m.id, heard: true) }
     }
 
@@ -591,7 +666,7 @@ final class AppStore {
 
     // MARK: Events
 
-    private func handle(event e: ServerEvent) {
+    func handle(event e: ServerEvent) {
         if e.type == "hello" {
             // Catch up on anything missed while disconnected.
             Task { await refresh() }
@@ -601,9 +676,15 @@ final class AppStore {
             runsEventGeneration += 1
         }
         send(.event(e))
+        if e.type == "delta", let id = e.id, let thread = e.thread {
+            prefetchDriveTTS(id: id, thread: thread, text: e.text ?? "")
+        }
         if e.type == "message", let m = e.message {
             speakIfDriveReply(m)
             announceIfBackgroundResult(m)
+            if m.status != .streaming, prefetchedTTS?.thread == m.thread, prefetchedTTS?.messageID == m.id {
+                cancelPrefetchedTTS()
+            }
         }
     }
 

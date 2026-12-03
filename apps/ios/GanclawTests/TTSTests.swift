@@ -57,6 +57,20 @@ final class TTSModelAndAPITests: XCTestCase {
         XCTAssertFalse(state.speechPreferences.useServerTTS, "user preference survives unpair")
     }
 
+    func testFinalizedSpokenPrefixRequiresNewlineAfterSeparator() {
+        XCTAssertNil(AppMessage.finalizedSpokenPrefix(in: "All tests passed."))
+        XCTAssertNil(AppMessage.finalizedSpokenPrefix(in: "All tests passed.\n---"))
+        XCTAssertNil(AppMessage.finalizedSpokenPrefix(in: "   \n---\nDetails"))
+        XCTAssertEqual(
+            AppMessage.finalizedSpokenPrefix(in: "All tests passed.\n---\n"),
+            "All tests passed."
+        )
+        XCTAssertEqual(
+            AppMessage.finalizedSpokenPrefix(in: "  All tests passed.  \n  ---  \nDetails here"),
+            "All tests passed."
+        )
+    }
+
     func testMeEndpointDecodesCapabilities() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [TTSMockProtocol.self]
@@ -377,6 +391,13 @@ final class AppStoreTTSTests: XCTestCase {
         store.unpair(reason: "")
     }
 
+    private func driveMsg(_ id: Int64, thread: String = "support", text: String,
+                          status: MessageStatus = .done, job: String? = nil) -> AppMessage {
+        AppMessage(id: id, thread: thread, role: .agent, text: text, files: [], actions: [], answer: nil,
+                   status: status, job: job, replyTo: nil, provider: nil,
+                   createdAt: Date(timeIntervalSince1970: Double(id)), updatedAt: Date(timeIntervalSince1970: Double(id)))
+    }
+
     func testChoosingOnDeviceVoiceAuditionsOnDeviceEvenWhenServerTTSEnabled() {
         var platform = Platform.inert
         var spoken = 0
@@ -392,5 +413,153 @@ final class AppStoreTTSTests: XCTestCase {
         store.chooseVoice("ava")
         XCTAssertEqual(synthesisCalls, 0)
         XCTAssertEqual(spoken, 1)
+    }
+
+    func testPrefetchesDriveTTSOnceSeparatorCompletesAndReusesAudio() async {
+        var platform = Platform.inert
+        var played: [Data] = []
+        platform.speech.playAudio = { data, done in
+            played.append(data)
+            done(true)
+        }
+        let store = AppStore(platform: platform)
+        store.send(.agentsLoaded([AgentSummary(name: "support", state: .idle, lastMessage: nil, needsYou: false)]))
+        store.send(.serverCapabilitiesLoaded(ServerCapabilities(tts: true)))
+        store.send(.driveStart("support"))
+        store.send(.driveAsked("How did the build go?", after: 5))
+
+        var requestedTexts: [String] = []
+        let clip = Data([0x49, 0x44, 0x33, 0x09])
+        store.synthesizeTTS = { text in
+            requestedTexts.append(text)
+            return clip
+        }
+
+        // Before separator newline arrives: no prefetch.
+        store.handle(event: ServerEvent(type: "delta", id: 6, thread: "support", text: "All tests passed."))
+        store.handle(event: ServerEvent(type: "delta", id: 6, thread: "support", text: "All tests passed.\n---"))
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(requestedTexts.isEmpty)
+
+        // Complete separator line followed by newline starts prefetch once.
+        store.handle(event: ServerEvent(type: "delta", id: 6, thread: "support", text: "All tests passed.\n---\nDetails line 1"))
+        await waitUntil { requestedTexts.count == 1 }
+        XCTAssertEqual(requestedTexts, ["All tests passed."])
+
+        // Further details deltas do not trigger duplicate fetches.
+        store.handle(event: ServerEvent(type: "delta", id: 6, thread: "support", text: "All tests passed.\n---\nDetails line 1\nDetails line 2"))
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(requestedTexts.count, 1)
+
+        // Final message reuses the prefetched clip without issuing a second TTS request.
+        store.handle(event: ServerEvent(
+            type: "message",
+            message: driveMsg(6, text: "All tests passed.\n---\nDetails line 1\nDetails line 2")
+        ))
+        await waitUntil { !played.isEmpty }
+        XCTAssertEqual(requestedTexts.count, 1)
+        XCTAssertEqual(played, [clip])
+        XCTAssertEqual(store.state.drive.phase, .listening)
+    }
+
+    func testEmptyDeltaResetCancelsPrefetchedTTS() async {
+        var platform = Platform.inert
+        var played: [Data] = []
+        platform.speech.playAudio = { data, done in
+            played.append(data)
+            done(true)
+        }
+        let store = AppStore(platform: platform)
+        store.send(.agentsLoaded([AgentSummary(name: "support", state: .idle, lastMessage: nil, needsYou: false)]))
+        store.send(.serverCapabilitiesLoaded(ServerCapabilities(tts: true)))
+        store.send(.driveStart("support"))
+        store.send(.driveAsked("Status?", after: 10))
+
+        var requestedTexts: [String] = []
+        var firstCancelled = false
+        let replacementClip = Data([0x49, 0x44, 0x33, 0x07])
+        store.synthesizeTTS = { text in
+            requestedTexts.append(text)
+            if text == "Old summary." {
+                do {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                } catch is CancellationError {
+                    firstCancelled = true
+                    throw CancellationError()
+                }
+                return Data([0x01])
+            }
+            return replacementClip
+        }
+
+        store.handle(event: ServerEvent(type: "delta", id: 11, thread: "support", text: "Old summary.\n---\nPartial"))
+        await waitUntil { requestedTexts.count == 1 }
+
+        // Empty delta signals provider fallback reset and cancels the stale prefetch.
+        store.handle(event: ServerEvent(type: "delta", id: 11, thread: "support", text: ""))
+        await waitUntil { firstCancelled }
+        XCTAssertTrue(firstCancelled)
+
+        store.handle(event: ServerEvent(type: "message", message: driveMsg(11, text: "New summary.\n---\nFinal details")))
+        await waitUntil { !played.isEmpty }
+        XCTAssertEqual(requestedTexts, ["Old summary.", "New summary."])
+        XCTAssertEqual(played, [replacementClip])
+    }
+
+    func testPrefetchedTTSQuotaErrorFallsBackAndSetsBackoff() async {
+        var platform = Platform.inert
+        var onDeviceSpoken: [String] = []
+        platform.speech.speak = { text, done in
+            onDeviceSpoken.append(text)
+            done()
+        }
+        let store = AppStore(platform: platform)
+        store.send(.agentsLoaded([AgentSummary(name: "support", state: .idle, lastMessage: nil, needsYou: false)]))
+        store.send(.serverCapabilitiesLoaded(ServerCapabilities(tts: true)))
+        store.send(.driveStart("support"))
+        store.send(.driveAsked("Check deploy", after: 20))
+
+        var synthesisCalls = 0
+        store.synthesizeTTS = { _ in
+            synthesisCalls += 1
+            throw APIError(status: 429, code: "tts_quota_exceeded", message: "TTS quota exceeded")
+        }
+
+        store.handle(event: ServerEvent(type: "delta", id: 21, thread: "support", text: "Deploy failed.\n---\nLogs"))
+        await waitUntil { synthesisCalls == 1 }
+
+        store.handle(event: ServerEvent(type: "message", message: driveMsg(21, text: "Deploy failed.\n---\nLogs")))
+        await waitUntil { onDeviceSpoken.count == 1 }
+        XCTAssertEqual(synthesisCalls, 1)
+        XCTAssertEqual(onDeviceSpoken, ["Deploy failed."])
+        XCTAssertNil(store.state.banner)
+
+        // Subsequent speech skips network while quota backoff is active.
+        store.repeatLastAnswer()
+        XCTAssertEqual(synthesisCalls, 1)
+        XCTAssertEqual(onDeviceSpoken, ["Deploy failed.", "Deploy failed."])
+    }
+
+    func testSkipsPrefetchForBackgroundJobStream() async {
+        let store = AppStore(platform: .inert)
+        store.send(.agentsLoaded([AgentSummary(name: "support", state: .idle, lastMessage: nil, needsYou: false)]))
+        store.send(.serverCapabilitiesLoaded(ServerCapabilities(tts: true)))
+        store.send(.driveStart("support"))
+        store.send(.driveAsked("Start the job", after: 30))
+
+        var synthesisCalls = 0
+        store.synthesizeTTS = { _ in
+            synthesisCalls += 1
+            return Data([0x49, 0x44, 0x33])
+        }
+
+        store.handle(event: ServerEvent(
+            type: "message",
+            message: driveMsg(31, text: "", status: .streaming, job: AppMessage.backgroundJob)
+        ))
+        store.handle(event: ServerEvent(type: "delta", id: 31, thread: "support", text: "Background done.\n---\nDetails"))
+        try? await Task.sleep(nanoseconds: 30_000_000)
+
+        XCTAssertEqual(synthesisCalls, 0)
     }
 }

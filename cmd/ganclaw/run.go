@@ -213,7 +213,7 @@ func cmdServe(ctx context.Context, args []string) (result error) {
 			app.Push = sender.Send
 		}
 		if ttsClient != nil {
-			app.TTS = ttsClient.Synthesize
+			app.TTSStream = ttsClient.SynthesizeStream
 			log.Info("server TTS enabled", "provider", cfg.TTS.Provider, "model", cfg.TTS.Model)
 		}
 		if err := app.Start(ctx); err != nil {

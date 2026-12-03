@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -53,6 +54,13 @@ func (e *Error) Error() string { return e.Message }
 // Audio holds synthesized speech bytes and their MIME content type.
 type Audio struct {
 	Data        []byte
+	ContentType string
+}
+
+// Stream holds an open synthesized speech stream and its MIME content type.
+// Callers must close Body when finished reading.
+type Stream struct {
+	Body        io.ReadCloser
 	ContentType string
 }
 
@@ -169,64 +177,16 @@ type elevenLabsRequest struct {
 
 // Synthesize converts text into spoken audio bytes.
 func (c *Client) Synthesize(ctx context.Context, text string) (Audio, error) {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return Audio{}, &Error{Kind: ErrBadRequest, Message: "text is required"}
+	resp, reqCtx, cancel, err := c.sendRequest(ctx, text, false)
+	if err != nil {
+		return Audio{}, err
 	}
-	if utf8.RuneCountInString(text) > c.maxTextRunes {
-		return Audio{}, &Error{
-			Kind:    ErrBadRequest,
-			Message: fmt.Sprintf("text exceeds %d characters", c.maxTextRunes),
-		}
-	}
-
-	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-
-	payload, err := json.Marshal(elevenLabsRequest{
-		Text:    text,
-		ModelID: c.model,
-	})
-	if err != nil {
-		return Audio{}, &Error{Kind: ErrUpstream, Message: "TTS request encoding failed"}
-	}
-
-	endpoint := c.baseURL + "/v1/text-to-speech/" + url.PathEscape(c.voiceID) +
-		"?output_format=" + url.QueryEscape(c.outputFormat)
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return Audio{}, &Error{Kind: ErrUpstream, Message: "TTS request creation failed"}
-	}
-	req.Header.Set("xi-api-key", c.apiKey)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "audio/mpeg")
-
-	resp, err := c.do(req)
-	if err != nil {
-		if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
-			return Audio{}, context.Canceled
-		}
-		if isTimeout(err, reqCtx) {
-			return Audio{}, &Error{Kind: ErrTimeout, Message: "TTS request timed out"}
-		}
-		return Audio{}, &Error{Kind: ErrUpstream, Message: "TTS transport failed"}
-	}
 	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return Audio{}, classifyStatus(resp.StatusCode, body)
-	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxAudioBytes+1))
 	if err != nil {
-		if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
-			return Audio{}, context.Canceled
-		}
-		if isTimeout(err, reqCtx) {
-			return Audio{}, &Error{Kind: ErrTimeout, Message: "TTS response timed out"}
-		}
-		return Audio{}, &Error{Kind: ErrUpstream, Message: "TTS audio read failed"}
+		return Audio{}, classifyReadError(ctx, reqCtx, err)
 	}
 	if len(data) == 0 {
 		return Audio{}, &Error{Kind: ErrUpstream, Message: "TTS returned empty audio"}
@@ -239,6 +199,177 @@ func (c *Client) Synthesize(ctx context.Context, text string) (Audio, error) {
 		Data:        data,
 		ContentType: audioContentType(resp.Header.Get("Content-Type")),
 	}, nil
+}
+
+// SynthesizeStream converts text into a streaming spoken audio response using
+// ElevenLabs' streaming endpoint. It reads the first non-empty chunk before
+// returning so empty or immediately failing upstream streams still report an
+// error before HTTP response headers are written.
+func (c *Client) SynthesizeStream(ctx context.Context, text string) (Stream, error) {
+	resp, reqCtx, cancel, err := c.sendRequest(ctx, text, true)
+	if err != nil {
+		return Stream{}, err
+	}
+
+	var first [4096]byte
+	var firstN int
+	var firstErr error
+	for firstN == 0 && firstErr == nil {
+		firstN, firstErr = resp.Body.Read(first[:])
+	}
+	if firstErr != nil && firstErr != io.EOF {
+		_ = resp.Body.Close()
+		cancel()
+		return Stream{}, classifyReadError(ctx, reqCtx, firstErr)
+	}
+	if firstN == 0 {
+		_ = resp.Body.Close()
+		cancel()
+		return Stream{}, &Error{Kind: ErrUpstream, Message: "TTS returned empty audio"}
+	}
+
+	ct := audioContentType(resp.Header.Get("Content-Type"))
+	if firstErr == io.EOF {
+		_ = resp.Body.Close()
+		cancel()
+		return Stream{
+			Body:        io.NopCloser(bytes.NewReader(append([]byte(nil), first[:firstN]...))),
+			ContentType: ct,
+		}, nil
+	}
+
+	return Stream{
+		Body: &streamBody{
+			prefix:    append([]byte(nil), first[:firstN]...),
+			body:      resp.Body,
+			remaining: int64(MaxAudioBytes - firstN),
+			ctx:       ctx,
+			reqCtx:    reqCtx,
+			cancel:    cancel,
+		},
+		ContentType: ct,
+	}, nil
+}
+
+func (c *Client) sendRequest(ctx context.Context, text string, stream bool) (*http.Response, context.Context, context.CancelFunc, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil, nil, nil, &Error{Kind: ErrBadRequest, Message: "text is required"}
+	}
+	if utf8.RuneCountInString(text) > c.maxTextRunes {
+		return nil, nil, nil, &Error{
+			Kind:    ErrBadRequest,
+			Message: fmt.Sprintf("text exceeds %d characters", c.maxTextRunes),
+		}
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
+
+	payload, err := json.Marshal(elevenLabsRequest{
+		Text:    text,
+		ModelID: c.model,
+	})
+	if err != nil {
+		cancel()
+		return nil, nil, nil, &Error{Kind: ErrUpstream, Message: "TTS request encoding failed"}
+	}
+
+	path := "/v1/text-to-speech/" + url.PathEscape(c.voiceID)
+	if stream {
+		path += "/stream"
+	}
+	endpoint := c.baseURL + path + "?output_format=" + url.QueryEscape(c.outputFormat)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		cancel()
+		return nil, nil, nil, &Error{Kind: ErrUpstream, Message: "TTS request creation failed"}
+	}
+	req.Header.Set("xi-api-key", c.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "audio/mpeg")
+
+	resp, err := c.do(req)
+	if err != nil {
+		cancel()
+		if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+			return nil, nil, nil, context.Canceled
+		}
+		if isTimeout(err, reqCtx) {
+			return nil, nil, nil, &Error{Kind: ErrTimeout, Message: "TTS request timed out"}
+		}
+		return nil, nil, nil, &Error{Kind: ErrUpstream, Message: "TTS transport failed"}
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		cancel()
+		return nil, nil, nil, classifyStatus(resp.StatusCode, body)
+	}
+
+	return resp, reqCtx, cancel, nil
+}
+
+func classifyReadError(ctx, reqCtx context.Context, err error) error {
+	if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if isTimeout(err, reqCtx) {
+		return &Error{Kind: ErrTimeout, Message: "TTS response timed out"}
+	}
+	return &Error{Kind: ErrUpstream, Message: "TTS audio read failed"}
+}
+
+type streamBody struct {
+	prefix    []byte
+	body      io.ReadCloser
+	remaining int64
+	ctx       context.Context
+	reqCtx    context.Context
+	cancel    context.CancelFunc
+	closeOnce sync.Once
+}
+
+func (s *streamBody) Read(p []byte) (int, error) {
+	if len(s.prefix) > 0 {
+		n := copy(p, s.prefix)
+		s.prefix = s.prefix[n:]
+		return n, nil
+	}
+	if s.remaining <= 0 {
+		var probe [1]byte
+		n, err := s.body.Read(probe[:])
+		if n > 0 {
+			return 0, &Error{Kind: ErrUpstream, Message: "TTS response too large"}
+		}
+		if err == nil {
+			return 0, nil
+		}
+		if err == io.EOF {
+			return 0, io.EOF
+		}
+		return 0, classifyReadError(s.ctx, s.reqCtx, err)
+	}
+	if int64(len(p)) > s.remaining {
+		p = p[:s.remaining]
+	}
+	n, err := s.body.Read(p)
+	s.remaining -= int64(n)
+	if err != nil && err != io.EOF {
+		return n, classifyReadError(s.ctx, s.reqCtx, err)
+	}
+	return n, err
+}
+
+func (s *streamBody) Close() error {
+	var err error
+	s.closeOnce.Do(func() {
+		// Close body before cancelling reqCtx so net/http can return the
+		// keep-alive connection to the pool when the stream reached EOF.
+		err = s.body.Close()
+		s.cancel()
+	})
+	return err
 }
 
 func isTimeout(err error, reqCtx context.Context) bool {

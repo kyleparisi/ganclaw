@@ -180,7 +180,7 @@ type AppCapabilities struct {
 func (c *Channel) handleMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"device":       r.Context().Value(ctxKey{}),
-		"capabilities": AppCapabilities{TTS: c.TTS != nil},
+		"capabilities": AppCapabilities{TTS: c.TTS != nil || c.TTSStream != nil},
 	})
 }
 
@@ -189,7 +189,7 @@ type ttsRequest struct {
 }
 
 func (c *Channel) handleTTS(w http.ResponseWriter, r *http.Request) {
-	if c.TTS == nil {
+	if c.TTSStream == nil && c.TTS == nil {
 		writeErr(w, http.StatusNotImplemented, "tts_disabled", "server TTS is not configured")
 		return
 	}
@@ -202,36 +202,52 @@ func (c *Channel) handleTTS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "text is required")
 		return
 	}
+	if c.TTSStream != nil {
+		stream, err := c.TTSStream(r.Context(), req.Text)
+		if err != nil {
+			c.writeTTSError(w, r, err)
+			return
+		}
+		if stream.Body == nil {
+			c.log.Warn("tts returned empty audio")
+			writeErr(w, http.StatusBadGateway, "tts_unavailable", "TTS synthesis failed")
+			return
+		}
+		defer stream.Body.Close()
+
+		ct := stream.ContentType
+		if ct == "" {
+			ct = "audio/mpeg"
+		}
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+
+		flusher, _ := w.(http.Flusher)
+		buf := make([]byte, 16<<10)
+		for {
+			n, readErr := stream.Body.Read(buf)
+			if n > 0 {
+				if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+					return
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			if readErr != nil {
+				if readErr != io.EOF && r.Context().Err() == nil {
+					c.log.Warn("tts stream read failed")
+					panic(http.ErrAbortHandler)
+				}
+				return
+			}
+		}
+	}
 	audio, err := c.TTS(r.Context(), req.Text)
 	if err != nil {
-		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
-			return
-		}
-		var ttsErr *tts.Error
-		if errors.As(err, &ttsErr) {
-			switch ttsErr.Kind {
-			case tts.ErrBadRequest:
-				writeErr(w, http.StatusBadRequest, "bad_request", ttsErr.Message)
-			case tts.ErrQuota:
-				c.log.Warn("tts quota exceeded")
-				writeErr(w, http.StatusTooManyRequests, "tts_quota_exceeded", "TTS quota exceeded")
-			case tts.ErrRateLimited:
-				c.log.Warn("tts rate limited")
-				writeErr(w, http.StatusTooManyRequests, "tts_rate_limited", "TTS rate limited")
-			case tts.ErrTimeout:
-				c.log.Warn("tts request timed out")
-				writeErr(w, http.StatusGatewayTimeout, "tts_timeout", "TTS request timed out")
-			case tts.ErrAuth:
-				c.log.Error("tts authentication failed")
-				writeErr(w, http.StatusBadGateway, "tts_unavailable", "TTS provider authentication failed")
-			default:
-				c.log.Warn("tts upstream failed", "status", ttsErr.StatusCode)
-				writeErr(w, http.StatusBadGateway, "tts_unavailable", "TTS synthesis failed")
-			}
-			return
-		}
-		c.log.Warn("tts synthesis failed")
-		writeErr(w, http.StatusBadGateway, "tts_unavailable", "TTS synthesis failed")
+		c.writeTTSError(w, r, err)
 		return
 	}
 	if len(audio.Data) == 0 {
@@ -249,6 +265,37 @@ func (c *Channel) handleTTS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(audio.Data)
+}
+
+func (c *Channel) writeTTSError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
+		return
+	}
+	var ttsErr *tts.Error
+	if errors.As(err, &ttsErr) {
+		switch ttsErr.Kind {
+		case tts.ErrBadRequest:
+			writeErr(w, http.StatusBadRequest, "bad_request", ttsErr.Message)
+		case tts.ErrQuota:
+			c.log.Warn("tts quota exceeded")
+			writeErr(w, http.StatusTooManyRequests, "tts_quota_exceeded", "TTS quota exceeded")
+		case tts.ErrRateLimited:
+			c.log.Warn("tts rate limited")
+			writeErr(w, http.StatusTooManyRequests, "tts_rate_limited", "TTS rate limited")
+		case tts.ErrTimeout:
+			c.log.Warn("tts request timed out")
+			writeErr(w, http.StatusGatewayTimeout, "tts_timeout", "TTS request timed out")
+		case tts.ErrAuth:
+			c.log.Error("tts authentication failed")
+			writeErr(w, http.StatusBadGateway, "tts_unavailable", "TTS provider authentication failed")
+		default:
+			c.log.Warn("tts upstream failed", "status", ttsErr.StatusCode)
+			writeErr(w, http.StatusBadGateway, "tts_unavailable", "TTS synthesis failed")
+		}
+		return
+	}
+	c.log.Warn("tts synthesis failed")
+	writeErr(w, http.StatusBadGateway, "tts_unavailable", "TTS synthesis failed")
 }
 
 // AgentSummary is one inbox row.

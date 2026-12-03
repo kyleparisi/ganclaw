@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/kyleparisi/ganclaw/internal/procexec"
 	"github.com/kyleparisi/ganclaw/internal/provider"
@@ -204,6 +207,207 @@ func TestRun(t *testing.T) {
 		assert.Equal(t, "plan", planMode)
 		assert.Equal(t, "no", planDecision)
 		assert.Contains(t, planArgs, "--sandbox")
+	})
+
+	t.Run("Returns immediately on clean end_turn and reaps subprocess in background without propagating turn cancel", func(t *testing.T) {
+		releaseWait := make(chan struct{})
+		stdinClosed := make(chan struct{})
+		waitDone := make(chan struct{})
+		var waitStarted atomic.Bool
+		var procCtx context.Context
+		p := subject(Config{
+			Environ: func() []string { return []string{"HOME=" + t.TempDir(), "PATH=/usr/bin:/bin"} },
+			Exec: procexec.Exec{Start: func(ctx context.Context, cmd procexec.Cmd) (*procexec.Proc, error) {
+				procCtx = ctx
+				inReader, inWriter, err := os.Pipe()
+				require.NoError(t, err)
+				outReader, outWriter, err := os.Pipe()
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = outReader.Close() })
+				go func() {
+					defer inReader.Close()
+					defer outWriter.Close()
+					dec := json.NewDecoder(inReader)
+					enc := json.NewEncoder(outWriter)
+					for {
+						var m struct {
+							ID     int    `json:"id"`
+							Method string `json:"method"`
+						}
+						if dec.Decode(&m) != nil {
+							close(stdinClosed)
+							return
+						}
+						result := map[string]any{}
+						switch m.Method {
+						case "session/new":
+							result["sessionId"] = "session-async"
+						case "session/prompt":
+							_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "Fast reply"}}}})
+							result["stopReason"] = "end_turn"
+						}
+						_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": result})
+					}
+				}()
+				return &procexec.Proc{
+					Stdin:  inWriter,
+					Stdout: outReader,
+					Wait: func() error {
+						waitStarted.Store(true)
+						<-releaseWait
+						close(waitDone)
+						return nil
+					},
+				}, nil
+			}},
+		})
+
+		turnCtx, cancelTurn := context.WithCancel(context.Background())
+		res, err := p.Run(turnCtx, provider.Request{Cwd: t.TempDir(), Prompt: "hello"})
+		require.NoError(t, err)
+		assert.Equal(t, provider.Result{Session: "session-async", Text: "Fast reply"}, res)
+
+		// Cancelling the turn context after Run returns (as router cleanup does)
+		// must not cancel the detached subprocess context while it exits cleanly.
+		cancelTurn()
+		assert.NoError(t, procCtx.Err())
+
+		// Stdin is closed immediately so the subprocess begins exiting even while Wait is still blocked.
+		select {
+		case <-stdinClosed:
+		case <-time.After(time.Second):
+			t.Fatal("expected stdin to be closed immediately after Run")
+		}
+		select {
+		case <-waitDone:
+			t.Fatal("Wait should still be blocked until releaseWait closes")
+		default:
+		}
+		assert.NoError(t, procCtx.Err())
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- p.Close() }()
+		close(releaseWait)
+
+		select {
+		case err := <-closeDone:
+			require.NoError(t, err)
+		case <-time.After(time.Second):
+			t.Fatal("Close did not finish after subprocess exited")
+		}
+		assert.True(t, waitStarted.Load())
+		assert.ErrorIs(t, procCtx.Err(), context.Canceled)
+	})
+
+	t.Run("Kills slow subprocess after reap timeout in background", func(t *testing.T) {
+		killed := make(chan struct{})
+		p := subject(Config{
+			Environ: func() []string { return []string{"HOME=" + t.TempDir(), "PATH=/usr/bin:/bin"} },
+			Exec: procexec.Exec{Start: func(ctx context.Context, cmd procexec.Cmd) (*procexec.Proc, error) {
+				inReader, inWriter, err := os.Pipe()
+				require.NoError(t, err)
+				outReader, outWriter, err := os.Pipe()
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = outReader.Close() })
+				go func() {
+					defer inReader.Close()
+					defer outWriter.Close()
+					dec := json.NewDecoder(inReader)
+					enc := json.NewEncoder(outWriter)
+					for {
+						var m struct {
+							ID     int    `json:"id"`
+							Method string `json:"method"`
+						}
+						if dec.Decode(&m) != nil {
+							return
+						}
+						result := map[string]any{}
+						switch m.Method {
+						case "session/new":
+							result["sessionId"] = "session-slow"
+						case "session/prompt":
+							_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "Done"}}}})
+							result["stopReason"] = "end_turn"
+						}
+						_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": result})
+					}
+				}()
+				return &procexec.Proc{
+					Stdin:  inWriter,
+					Stdout: outReader,
+					Wait: func() error {
+						<-killed
+						return nil
+					},
+					Kill: func() error {
+						close(killed)
+						return nil
+					},
+				}, nil
+			}},
+		})
+		p.reapTimeout = 20 * time.Millisecond
+
+		res, err := p.Run(context.Background(), provider.Request{Cwd: t.TempDir(), Prompt: "hello"})
+		require.NoError(t, err)
+		assert.Equal(t, "Done", res.Text)
+		require.NoError(t, p.Close())
+
+		select {
+		case <-killed:
+		default:
+			t.Fatal("expected slow subprocess to be killed after reapTimeout")
+		}
+	})
+
+	t.Run("Reaps subprocess synchronously on error", func(t *testing.T) {
+		var waited atomic.Bool
+		p := subject(Config{
+			Environ: func() []string { return []string{"HOME=" + t.TempDir(), "PATH=/usr/bin:/bin"} },
+			Exec: procexec.Exec{Start: func(ctx context.Context, cmd procexec.Cmd) (*procexec.Proc, error) {
+				inReader, inWriter, err := os.Pipe()
+				require.NoError(t, err)
+				outReader, outWriter, err := os.Pipe()
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = outReader.Close() })
+				go func() {
+					defer inReader.Close()
+					defer outWriter.Close()
+					dec := json.NewDecoder(inReader)
+					enc := json.NewEncoder(outWriter)
+					for {
+						var m struct {
+							ID     int    `json:"id"`
+							Method string `json:"method"`
+						}
+						if dec.Decode(&m) != nil {
+							return
+						}
+						switch m.Method {
+						case "session/new":
+							_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{"sessionId": "session-err"}})
+						case "session/prompt":
+							_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32000, "message": "boom"}})
+						default:
+							_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{}})
+						}
+					}
+				}()
+				return &procexec.Proc{
+					Stdin:  inWriter,
+					Stdout: outReader,
+					Wait: func() error {
+						waited.Store(true)
+						return nil
+					},
+				}, nil
+			}},
+		})
+
+		_, err := p.Run(context.Background(), provider.Request{Cwd: t.TempDir(), Prompt: "hello"})
+		require.Error(t, err)
+		assert.True(t, waited.Load())
 	})
 }
 

@@ -43,9 +43,13 @@ type Channel struct {
 	// Push is nil unless APNs is configured. Delivery failures never fail a reply.
 	Push func(context.Context, store.AppPush, store.AppMessage) (bool, error)
 	// TTS synthesizes spoken audio for native app clients. Nil when disabled.
-	TTS    func(context.Context, string) (tts.Audio, error)
-	Agents map[string]agent.Agent
-	Store  *store.Store
+	TTS func(context.Context, string) (tts.Audio, error)
+	// TTSStream streams synthesized spoken audio for native app clients. When
+	// set, handleTTS prefers it over TTS so chunks reach clients without
+	// waiting for the full upstream clip to buffer.
+	TTSStream func(context.Context, string) (tts.Stream, error)
+	Agents    map[string]agent.Agent
+	Store     *store.Store
 	// Submit queues a turn, typically (*router.Router).Submit.
 	Submit func(router.Message) bool
 	// ActiveRuns returns currently queued or running turns across the router. Optional.
