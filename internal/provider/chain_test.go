@@ -478,3 +478,89 @@ func TestChainCooldown(t *testing.T) {
 		assert.Equal(t, Status{Provider: "plain"}, got[2])
 	})
 }
+
+func TestChainWarm(t *testing.T) {
+	subject := (*Chain).Warm
+
+	t.Run("Warms preferred provider and records created session", func(t *testing.T) {
+		var gotReq Request
+		chain := &Chain{Providers: []Provider{
+			&Funcs{ProviderName: "antigravity", RunFunc: func(ctx context.Context, req Request) (Result, error) {
+				t.Fatal("antigravity should not run")
+				return Result{}, nil
+			}},
+			&WarmFuncs{
+				Funcs: Funcs{ProviderName: "codex", RunFunc: func(ctx context.Context, req Request) (Result, error) {
+					return Result{Text: "ok"}, nil
+				}},
+				WarmFunc: func(ctx context.Context, req Request) (string, error) {
+					gotReq = req
+					return "thread-warm-1", nil
+				},
+			},
+		}}
+
+		sessions := Sessions{}
+		used, err := subject(chain, context.Background(), sessions, Request{
+			Cwd:            "/srv/work",
+			PreferProvider: "codex",
+			Settings:       Settings{CodexModel: "gpt-fast"},
+		})
+
+		require.NoError(t, err)
+		assert.Equal(t, "codex", used)
+		assert.Equal(t, "thread-warm-1", sessions["codex"])
+		assert.Equal(t, "/srv/work", gotReq.Cwd)
+		assert.Equal(t, "gpt-fast", gotReq.Settings.CodexModel)
+	})
+
+	t.Run("Returns empty provider when selected provider does not support warming", func(t *testing.T) {
+		warmed := false
+		chain := &Chain{Providers: []Provider{
+			&Funcs{ProviderName: "claude", RunFunc: func(ctx context.Context, req Request) (Result, error) {
+				return Result{Text: "ok"}, nil
+			}},
+			&WarmFuncs{
+				Funcs: Funcs{ProviderName: "codex"},
+				WarmFunc: func(ctx context.Context, req Request) (string, error) {
+					warmed = true
+					return "t1", nil
+				},
+			},
+		}}
+
+		used, err := subject(chain, context.Background(), Sessions{}, Request{PreferProvider: "claude"})
+
+		require.NoError(t, err)
+		assert.Empty(t, used)
+		assert.False(t, warmed)
+	})
+
+	t.Run("Warm failure does not put provider into cooldown", func(t *testing.T) {
+		ran := false
+		chain := &Chain{Providers: []Provider{
+			&WarmFuncs{
+				Funcs: Funcs{ProviderName: "codex", RunFunc: func(ctx context.Context, req Request) (Result, error) {
+					ran = true
+					return Result{Text: "ok"}, nil
+				}},
+				WarmFunc: func(ctx context.Context, req Request) (string, error) {
+					return "", ErrUnavailable
+				},
+			},
+			&Funcs{ProviderName: "claude", RunFunc: func(ctx context.Context, req Request) (Result, error) {
+				t.Fatal("claude should not be used when codex is not in cooldown")
+				return Result{}, nil
+			}},
+		}}
+
+		used, err := subject(chain, context.Background(), Sessions{}, Request{PreferProvider: "codex"})
+		assert.Equal(t, "codex", used)
+		assert.ErrorIs(t, err, ErrUnavailable)
+
+		runProv, _, runErr := chain.Run(context.Background(), Sessions{}, Request{PreferProvider: "codex", Prompt: "hi"})
+		require.NoError(t, runErr)
+		assert.Equal(t, "codex", runProv)
+		assert.True(t, ran)
+	})
+}

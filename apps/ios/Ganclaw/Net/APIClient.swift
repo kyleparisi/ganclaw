@@ -155,6 +155,13 @@ struct APIClient {
         _ = try await send(request("POST", "/app/v1/threads/\(escape(agent))/reset"), as: R.self)
     }
 
+    func warm(agent: String, driveMode: Bool = false) async throws {
+        struct Body: Encodable { var driveMode: Bool? }
+        struct R: Decodable { var ok: Bool }
+        _ = try await sendJSON("POST", "/app/v1/threads/\(escape(agent))/warm",
+                               body: Body(driveMode: driveMode ? true : nil), as: R.self)
+    }
+
     func openItems(done: Bool) async throws -> [OpenItem] {
         struct R: Decodable { var items: [OpenItem] }
         return try await send(request("GET", "/app/v1/open-items", query: [URLQueryItem(name: "done", value: String(done))]), as: R.self).items

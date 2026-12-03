@@ -53,6 +53,7 @@ func (c *Channel) Handler(version string) http.Handler {
 	auth.HandleFunc("POST /app/v1/threads/{agent}/messages", c.handleSend)
 	auth.HandleFunc("POST /app/v1/threads/{agent}/stop", c.handleStop)
 	auth.HandleFunc("POST /app/v1/threads/{agent}/reset", c.handleReset)
+	auth.HandleFunc("POST /app/v1/threads/{agent}/warm", c.handleWarm)
 	auth.HandleFunc("POST /app/v1/threads/{agent}/files", c.handleUpload)
 	auth.HandleFunc("GET /app/v1/files/{id}", c.handleFile)
 	openitems.Register(auth, "/app/v1/open-items", c.Store)
@@ -537,6 +538,39 @@ func (c *Channel) handleStop(w http.ResponseWriter, r *http.Request) {
 
 func (c *Channel) handleReset(w http.ResponseWriter, r *http.Request) {
 	c.command(w, r, "/new")
+}
+
+type warmRequest struct {
+	DriveMode bool `json:"drive_mode,omitempty"`
+}
+
+func (c *Channel) handleWarm(w http.ResponseWriter, r *http.Request) {
+	n, ok := c.agentParam(w, r)
+	if !ok {
+		return
+	}
+	var req warmRequest
+	if r.Body != nil {
+		dec := json.NewDecoder(io.LimitReader(r.Body, maxJSON))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON: "+err.Error())
+			return
+		}
+	}
+	if c.Warm != nil {
+		warm := router.WarmRequest{
+			ChatKey: ChatKey(n),
+			Agent:   n,
+		}
+		if req.DriveMode {
+			a := c.Agents[n]
+			warm.PreferProvider = a.Drive.Provider
+			warm.Settings = a.Drive.Settings
+		}
+		c.Warm(warm)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (c *Channel) command(w http.ResponseWriter, r *http.Request, cmd string) {

@@ -130,6 +130,29 @@ final class TTSModelAndAPITests: XCTestCase {
             XCTFail("Unexpected error: \(error)")
         }
     }
+
+    func testWarmEndpointPostsDriveModeFlag() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TTSMockProtocol.self]
+        let api = APIClient(baseURL: URL(string: "https://example.com")!, token: "tok", session: URLSession(configuration: config))
+
+        var gotMethod: String?
+        var gotPath: String?
+        var gotDriveMode: Bool?
+        TTSMockProtocol.handler = { request in
+            gotMethod = request.httpMethod
+            gotPath = request.url?.path
+            let body = try? JSONSerialization.jsonObject(with: readBody(request)) as? [String: Any]
+            gotDriveMode = body?["drive_mode"] as? Bool
+            return (200, Data(#"{"ok":true}"#.utf8))
+        }
+        defer { TTSMockProtocol.handler = nil }
+
+        try await api.warm(agent: "support", driveMode: true)
+        XCTAssertEqual(gotMethod, "POST")
+        XCTAssertEqual(gotPath, "/app/v1/threads/support/warm")
+        XCTAssertEqual(gotDriveMode, true)
+    }
 }
 
 @MainActor
@@ -561,5 +584,28 @@ final class AppStoreTTSTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 30_000_000)
 
         XCTAssertEqual(synthesisCalls, 0)
+    }
+
+    func testDriveStartAndAgentSwitchTriggerPrewarm() async {
+        let store = AppStore(platform: .inert)
+        store.send(.agentsLoaded([
+            AgentSummary(name: "support", state: .idle, lastMessage: nil, needsYou: false),
+            AgentSummary(name: "sales", state: .idle, lastMessage: nil, needsYou: false),
+        ]))
+        var warmed: [(String, Bool)] = []
+        store.warmThread = { agent, driveMode in
+            warmed.append((agent, driveMode))
+        }
+
+        await store.startDrive("support")
+        await waitUntil { warmed.count == 1 }
+        XCTAssertEqual(warmed.first?.0, "support")
+        XCTAssertEqual(warmed.first?.1, true)
+
+        store.selectDriveAgent("sales")
+        await waitUntil { warmed.count == 2 }
+        XCTAssertEqual(warmed.last?.0, "sales")
+        XCTAssertEqual(warmed.last?.1, true)
+        XCTAssertEqual(store.state.drive.agent, "sales")
     }
 }

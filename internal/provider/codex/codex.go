@@ -257,6 +257,51 @@ func (p *Provider) Run(ctx context.Context, req provider.Request) (provider.Resu
 	return res, err
 }
 
+// Warm ensures the app-server is running and the thread for req is loaded in
+// memory with matching settings so the next Run can go straight to turn/start.
+func (p *Provider) Warm(ctx context.Context, req provider.Request) (string, error) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return "", errors.New("codex provider closed")
+	}
+	model := firstNonEmpty(req.Settings.CodexModel, p.cfg.Model)
+	sandbox := firstNonEmpty(req.Settings.CodexSandbox, p.cfg.Sandbox)
+	var alreadyLoaded bool
+	if req.Session != "" {
+		if prev, ok := p.srv.loaded[req.Session]; ok {
+			if model == "" && prev.model != "" && prev.defaultModel != "" {
+				model = prev.defaultModel
+			}
+			alreadyLoaded = prev.model == model && prev.sandbox == sandbox && prev.noMCP == req.Settings.NoMCP
+		}
+	}
+	needsRestart := p.srv.exited() || p.stale || (!alreadyLoaded && len(p.srv.loaded) >= p.cfg.MaxLoadedThreads)
+	p.mu.Unlock()
+
+	if needsRestart {
+		p.restart("prewarm")
+	}
+
+	p.gate.RLock()
+	srv := p.server()
+	if srv.exited() {
+		p.gate.RUnlock()
+		return "", fmt.Errorf("%w: codex app-server exited: %v", provider.ErrUnavailable, p.exitErr(srv))
+	}
+	if req.Session != "" && p.turn(req.Session) != nil {
+		p.gate.RUnlock()
+		return req.Session, nil
+	}
+	threadID, _, err := p.ensureThread(ctx, srv, req)
+	p.gate.RUnlock()
+	p.afterRun()
+	if err != nil {
+		return "", err
+	}
+	return threadID, nil
+}
+
 func (p *Provider) run(ctx context.Context, srv *server, req provider.Request) (provider.Result, error) {
 	if srv.exited() {
 		return provider.Result{}, fmt.Errorf("%w: codex app-server exited: %v", provider.ErrUnavailable, p.exitErr(srv))
@@ -589,7 +634,9 @@ func (p *Provider) restart(reason string) {
 	p.mu.Lock()
 	old := p.srv
 	loaded := len(old.loaded)
-	skip := p.closed || (reason == "idle" && loaded == 0 && !old.exited())
+	skip := p.closed ||
+		(reason == "idle" && loaded == 0 && !old.exited()) ||
+		(reason == "prewarm" && !old.exited() && !p.stale && loaded < p.cfg.MaxLoadedThreads)
 	p.mu.Unlock()
 	if skip {
 		return

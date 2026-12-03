@@ -36,6 +36,8 @@ final class AppStore {
     @ObservationIgnored private var ttsQuotaBackoffUntil: Date?
     /// Overridable in tests to drive server TTS synthesis deterministically.
     @ObservationIgnored var synthesizeTTS: ((String) async throws -> Data)?
+    /// Overridable in tests to observe session pre-warm requests deterministically.
+    @ObservationIgnored var warmThread: ((String, Bool) async -> Void)?
     /// Overridable in tests to inject a custom URLSession-backed APIClient.
     @ObservationIgnored var makeClient: (URL, String) -> APIClient = { APIClient(baseURL: $0, token: $1) }
 
@@ -557,6 +559,7 @@ final class AppStore {
         guard let agent = agent ?? state.sortedAgents.first?.name else { return }
         stopSpeaking()
         send(.driveStart(agent))
+        warmDriveAgent(agent)
         do {
             try await platform.speech.requestAccess()
             guard state.drive.active else { return }
@@ -569,6 +572,22 @@ final class AppStore {
         if state.drive.active {
             Task { await loadThread(agent) }
         }
+    }
+
+    func selectDriveAgent(_ agent: String) {
+        cancelPrefetchedTTS()
+        send(.driveAgent(agent))
+        warmDriveAgent(agent)
+        Task { await loadThread(agent) }
+    }
+
+    func warmDriveAgent(_ agent: String) {
+        if let custom = warmThread {
+            Task { await custom(agent, true) }
+            return
+        }
+        guard let client else { return }
+        Task { try? await client.warm(agent: agent, driveMode: true) }
     }
 
     func exitDrive() {

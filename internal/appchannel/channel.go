@@ -52,6 +52,8 @@ type Channel struct {
 	Store     *store.Store
 	// Submit queues a turn, typically (*router.Router).Submit.
 	Submit func(router.Message) bool
+	// Warm queues a silent session pre-warm, typically (*router.Router).Warm. Optional.
+	Warm func(router.WarmRequest) bool
 	// ActiveRuns returns currently queued or running turns across the router. Optional.
 	ActiveRuns func() []router.ActiveRun
 	// FilesDir holds uploaded files and copies of files agents send.
