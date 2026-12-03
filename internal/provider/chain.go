@@ -76,50 +76,9 @@ func (c *Chain) Has(name string) bool {
 // of the provider that answered.
 func (c *Chain) Run(ctx context.Context, sessions Sessions, req Request) (string, Result, error) {
 	log := logx.OrDiscard(c.Logger)
-	if len(c.Providers) == 0 {
-		return "", Result{}, errors.New("no providers configured")
-	}
-
-	var order []Provider
-	var readyCount int
-	if req.Provider != "" {
-		// Pinned requests bypass cooldown skipping so callers get an explicit
-		// attempt on the requested provider (never falling back). Real
-		// unavailability still records the shared cooldown below.
-		for _, p := range c.Providers {
-			if p.Name() == req.Provider {
-				order = []Provider{p}
-				break
-			}
-		}
-		if len(order) == 0 {
-			return "", Result{}, fmt.Errorf("provider %q is not configured", req.Provider)
-		}
-		readyCount = 1
-	} else {
-		providers := c.Providers
-		if req.PreferProvider != "" {
-			if preferred := moveToFront(c.Providers, req.PreferProvider); preferred != nil {
-				providers = preferred
-			} else {
-				log.Warn("preferred provider is not configured, using default order", "provider", req.PreferProvider)
-			}
-		}
-		// Providers still cooling down go to the back of the line: they are
-		// only tried if everything else fails too.
-		var ready, cooling []Provider
-		for _, p := range providers {
-			if c.coolingDown(ctx, p) {
-				cooling = append(cooling, p)
-			} else {
-				ready = append(ready, p)
-			}
-		}
-		if len(cooling) > 0 && len(ready) > 0 {
-			log.Debug("skipping providers in cooldown", "skipped", names(cooling))
-		}
-		readyCount = len(ready)
-		order = append(ready, cooling...)
+	order, readyCount, err := c.selectOrder(ctx, log, req)
+	if err != nil {
+		return "", Result{}, err
 	}
 
 	var attempts []Attempt
@@ -159,6 +118,71 @@ func (c *Chain) Run(ctx context.Context, sessions Sessions, req Request) (string
 		}
 	}
 	return "", Result{}, &ChainError{Attempts: attempts}
+}
+
+// Warm pre-warms the highest-priority provider selected for req if it
+// implements Warmer. Like Run, any existing session is read from sessions and
+// any newly created session ID is stored back into sessions. It does not apply
+// cooldowns on failure so speculative warm-ups never penalize a provider.
+func (c *Chain) Warm(ctx context.Context, sessions Sessions, req Request) (string, error) {
+	log := logx.OrDiscard(c.Logger)
+	order, _, err := c.selectOrder(ctx, log, req)
+	if err != nil {
+		return "", err
+	}
+	p := order[0]
+	w, ok := p.(Warmer)
+	if !ok {
+		return "", nil
+	}
+	r := req
+	r.Session = sessions[p.Name()]
+	session, err := w.Warm(ctx, r)
+	if session != "" {
+		sessions[p.Name()] = session
+	}
+	return p.Name(), err
+}
+
+func (c *Chain) selectOrder(ctx context.Context, log *slog.Logger, req Request) ([]Provider, int, error) {
+	if len(c.Providers) == 0 {
+		return nil, 0, errors.New("no providers configured")
+	}
+
+	if req.Provider != "" {
+		// Pinned requests bypass cooldown skipping so callers get an explicit
+		// attempt on the requested provider (never falling back). Real
+		// unavailability still records the shared cooldown in Run.
+		for _, p := range c.Providers {
+			if p.Name() == req.Provider {
+				return []Provider{p}, 1, nil
+			}
+		}
+		return nil, 0, fmt.Errorf("provider %q is not configured", req.Provider)
+	}
+
+	providers := c.Providers
+	if req.PreferProvider != "" {
+		if preferred := moveToFront(c.Providers, req.PreferProvider); preferred != nil {
+			providers = preferred
+		} else {
+			log.Warn("preferred provider is not configured, using default order", "provider", req.PreferProvider)
+		}
+	}
+	// Providers still cooling down go to the back of the line: they are
+	// only tried if everything else fails too.
+	var ready, cooling []Provider
+	for _, p := range providers {
+		if c.coolingDown(ctx, p) {
+			cooling = append(cooling, p)
+		} else {
+			ready = append(ready, p)
+		}
+	}
+	if len(cooling) > 0 && len(ready) > 0 {
+		log.Debug("skipping providers in cooldown", "skipped", names(cooling))
+	}
+	return append(ready, cooling...), len(ready), nil
 }
 
 // Status reports every provider's status, including chain cooldowns.
@@ -303,3 +327,13 @@ type StatusFuncs struct {
 }
 
 func (f *StatusFuncs) Status(ctx context.Context) (Status, error) { return f.StatusFunc(ctx) }
+
+// WarmFuncs is a Funcs that also supports pre-warming.
+type WarmFuncs struct {
+	Funcs
+	WarmFunc func(ctx context.Context, req Request) (string, error)
+}
+
+func (f *WarmFuncs) Warm(ctx context.Context, req Request) (string, error) {
+	return f.WarmFunc(ctx, req)
+}

@@ -905,3 +905,53 @@ func TestQuietPostMessage(t *testing.T) {
 		}
 	})
 }
+
+func TestWarmEndpoint(t *testing.T) {
+	subject := newHarness
+
+	t.Run("Forwards drive_mode overrides to Channel.Warm", func(t *testing.T) {
+		h := subject(t, func(provider.Request) string { return "ok" })
+		a := h.ch.Agents["infra"]
+		a.Drive = agent.DriveSettings{
+			Provider: "codex",
+			Settings: provider.Settings{CodexModel: "gpt-fast"},
+		}
+		h.ch.Agents["infra"] = a
+		var got []router.WarmRequest
+		h.ch.Warm = func(req router.WarmRequest) bool {
+			got = append(got, req)
+			return true
+		}
+		h.pair()
+
+		var resp struct {
+			OK bool `json:"ok"`
+		}
+		require.Equal(t, http.StatusOK, h.do("POST", "/app/v1/threads/infra/warm", map[string]any{"drive_mode": true}, &resp))
+		assert.True(t, resp.OK)
+		require.Len(t, got, 1)
+		assert.Equal(t, ChatKey("infra"), got[0].ChatKey)
+		assert.Equal(t, "infra", got[0].Agent)
+		assert.Equal(t, "codex", got[0].PreferProvider)
+		assert.Equal(t, "gpt-fast", got[0].Settings.CodexModel)
+
+		// Empty body warms without drive overrides.
+		require.Equal(t, http.StatusOK, h.do("POST", "/app/v1/threads/infra/warm", nil, &resp))
+		assert.True(t, resp.OK)
+		require.Len(t, got, 2)
+		assert.Empty(t, got[1].PreferProvider)
+		assert.Empty(t, got[1].Settings.CodexModel)
+	})
+
+	t.Run("Rejects unknown agents and unknown JSON fields", func(t *testing.T) {
+		h := subject(t, func(provider.Request) string { return "ok" })
+		h.ch.Warm = func(router.WarmRequest) bool {
+			t.Fatal("Warm should not be called for invalid requests")
+			return true
+		}
+		h.pair()
+
+		assert.Equal(t, http.StatusNotFound, h.do("POST", "/app/v1/threads/missing/warm", map[string]any{"drive_mode": true}, nil))
+		assert.Equal(t, http.StatusBadRequest, h.do("POST", "/app/v1/threads/infra/warm", map[string]any{"extra": true}, nil))
+	})
+}

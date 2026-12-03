@@ -85,8 +85,7 @@ struct DriveView: View {
             Menu {
                 ForEach(store.state.sortedAgents) { a in
                     Button(Theme.displayName(a.name)) {
-                        store.send(.driveAgent(a.name))
-                        Task { await store.loadThread(a.name) }
+                        store.selectDriveAgent(a.name)
                     }
                 }
             } label: {

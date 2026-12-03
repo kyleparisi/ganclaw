@@ -868,3 +868,105 @@ func TestTurnErrorIs(t *testing.T) {
 		}
 	})
 }
+
+func TestWarm(t *testing.T) {
+	subject := (*Provider).Warm
+
+	t.Run("Starts and caches thread so subsequent Run skips thread RPCs", func(t *testing.T) {
+		var threadStarts, threadResumes, turnStarts int
+		server := &fakeAppServer{
+			Handle: func(s *fakeAppServer, method string, params json.RawMessage) (any, *rpcError) {
+				switch method {
+				case "thread/start":
+					threadStarts++
+					var p threadParams
+					require.NoError(t, json.Unmarshal(params, &p))
+					assert.Equal(t, "gpt-fast", p.Model)
+					return map[string]any{"thread": map[string]any{"id": "thread-warm"}, "model": "gpt-fast"}, nil
+				case "thread/resume":
+					threadResumes++
+					return threadResult("thread-warm"), nil
+				case "turn/start":
+					turnStarts++
+					s.NotifyAfterReply("item/completed", itemEvent("thread-warm", "turn-1", agentItem("m1", "final_answer", "Ready")))
+					s.NotifyAfterReply("turn/completed", completed("thread-warm", "turn-1", "completed", nil))
+					return turnResult("turn-1"), nil
+				}
+				return nil, nil
+			},
+		}
+		p := newTestProvider(t, server)
+
+		req := provider.Request{
+			Cwd:          "/srv/work",
+			Instructions: "Be concise.",
+			Settings:     provider.Settings{CodexModel: "gpt-fast"},
+		}
+		sessionID, err := subject(p, context.Background(), req)
+		require.NoError(t, err)
+		assert.Equal(t, "thread-warm", sessionID)
+		assert.Equal(t, 1, threadStarts)
+		assert.Equal(t, 0, threadResumes)
+		assert.Equal(t, 0, turnStarts)
+
+		// Repeat warm and real Run with matching settings skip thread/start and thread/resume.
+		req.Session = sessionID
+		againID, err := subject(p, context.Background(), req)
+		require.NoError(t, err)
+		assert.Equal(t, "thread-warm", againID)
+		assert.Equal(t, 1, threadStarts)
+		assert.Equal(t, 0, threadResumes)
+
+		req.Prompt = "Status?"
+		res, err := p.Run(context.Background(), req)
+		require.NoError(t, err)
+		assert.Equal(t, "Ready", res.Text)
+		assert.Equal(t, 1, threadStarts)
+		assert.Equal(t, 0, threadResumes)
+		assert.Equal(t, 1, turnStarts)
+	})
+
+	t.Run("Restarts at-capacity app-server before warming so thread stays loaded", func(t *testing.T) {
+		var resumes int
+		server := &fakeAppServer{
+			Handle: func(s *fakeAppServer, method string, params json.RawMessage) (any, *rpcError) {
+				switch method {
+				case "thread/start":
+					return threadResult("other-thread"), nil
+				case "thread/resume":
+					resumes++
+					var p threadParams
+					require.NoError(t, json.Unmarshal(params, &p))
+					return threadResult(p.ThreadID), nil
+				case "turn/start":
+					var p turnStartParams
+					require.NoError(t, json.Unmarshal(params, &p))
+					s.NotifyAfterReply("item/completed", itemEvent(p.ThreadID, "t1", agentItem("m1", "final_answer", "ok")))
+					s.NotifyAfterReply("turn/completed", completed(p.ThreadID, "t1", "completed", nil))
+					return turnResult("t1"), nil
+				}
+				return nil, nil
+			},
+		}
+		p, err := New(context.Background(), Config{Exec: server.Exec(), MaxLoadedThreads: 1})
+		require.NoError(t, err)
+		t.Cleanup(func() { p.Close() })
+
+		_, err = p.Run(context.Background(), provider.Request{Prompt: "fill slot"})
+		require.NoError(t, err)
+		assert.Equal(t, 1, server.Starts())
+
+		// App-server is at MaxLoadedThreads (1): Warm restarts first, then resumes drive-thread.
+		id, err := subject(p, context.Background(), provider.Request{Session: "drive-thread"})
+		require.NoError(t, err)
+		assert.Equal(t, "drive-thread", id)
+		assert.Equal(t, 2, server.Starts())
+		assert.Equal(t, 1, resumes)
+
+		// Follow-up Run on drive-thread uses the warmed thread without another resume.
+		res, err := p.Run(context.Background(), provider.Request{Session: "drive-thread", Prompt: "hello"})
+		require.NoError(t, err)
+		assert.Equal(t, "ok", res.Text)
+		assert.Equal(t, 1, resumes)
+	})
+}

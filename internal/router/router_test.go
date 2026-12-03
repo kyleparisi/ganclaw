@@ -1108,3 +1108,96 @@ func TestMessageProviderAndSettingsOverrides(t *testing.T) {
 		require.Len(t, seen, 2)
 	})
 }
+
+func TestRouterWarm(t *testing.T) {
+	subject := (*Router).Warm
+
+	t.Run("Pre-warms idle chat, saves session, and serializes with subsequent turn", func(t *testing.T) {
+		db := store.NewTestStore(t)
+		out := newReplies()
+		warmStarted := make(chan struct{})
+		releaseWarm := make(chan struct{})
+		var warmReq provider.Request
+		var runSession string
+
+		ctx, cancel := context.WithCancel(context.Background())
+		r := New(ctx, Config{
+			Agents: testAgents(),
+			Store:  db,
+			Warm: func(ctx context.Context, sessions provider.Sessions, req provider.Request) (string, error) {
+				warmReq = req
+				close(warmStarted)
+				<-releaseWarm
+				sessions["codex"] = "warmed-thread-1"
+				return "codex", nil
+			},
+			Run: func(ctx context.Context, sessions provider.Sessions, req provider.Request) (string, provider.Result, error) {
+				runSession = sessions["codex"]
+				return "codex", provider.Result{Session: sessions["codex"], Text: "fast answer"}, nil
+			},
+		})
+		t.Cleanup(func() { cancel(); r.Wait() })
+
+		ok := subject(r, WarmRequest{
+			ChatKey:        "app:assistant",
+			Agent:          "assistant",
+			PreferProvider: "codex",
+			Settings:       provider.Settings{CodexModel: "gpt-fast"},
+		})
+		require.True(t, ok)
+		<-warmStarted
+		assert.Empty(t, r.ActiveRuns(), "pre-warm must not appear as an active user run")
+
+		// A duplicate warm while warming is ignored; a real message waits for warm to finish.
+		require.True(t, subject(r, WarmRequest{ChatKey: "app:assistant", Agent: "assistant"}))
+		require.True(t, r.Submit(out.msg("app:assistant", "How is the build?")))
+		close(releaseWarm)
+
+		assert.Equal(t, "fast answer", out.next(t))
+		assert.Equal(t, "codex", warmReq.PreferProvider)
+		assert.Equal(t, "gpt-fast", warmReq.Settings.CodexModel)
+		assert.Equal(t, "warmed-thread-1", runSession)
+
+		saved, err := db.Sessions(context.Background(), "app:assistant")
+		require.NoError(t, err)
+		assert.Equal(t, "warmed-thread-1", saved["codex"])
+	})
+
+	t.Run("Skips warming when a turn is already active", func(t *testing.T) {
+		db := store.NewTestStore(t)
+		out := newReplies()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		warmCalled := false
+
+		ctx, cancel := context.WithCancel(context.Background())
+		r := New(ctx, Config{
+			Agents: testAgents(),
+			Store:  db,
+			Warm: func(ctx context.Context, sessions provider.Sessions, req provider.Request) (string, error) {
+				warmCalled = true
+				return "codex", nil
+			},
+			Run: func(ctx context.Context, sessions provider.Sessions, req provider.Request) (string, provider.Result, error) {
+				if req.Prompt == "working" {
+					close(started)
+					<-release
+				}
+				return "codex", provider.Result{Text: "done"}, nil
+			},
+		})
+		t.Cleanup(func() { cancel(); r.Wait() })
+
+		require.True(t, r.Submit(out.msg("app:assistant", "working")))
+		<-started
+
+		require.True(t, subject(r, WarmRequest{ChatKey: "app:assistant", Agent: "assistant"}))
+		close(release)
+
+		assert.Equal(t, "done", out.next(t))
+		// Send a follow-up turn so the worker drains anything queued after the first turn.
+		require.True(t, r.Submit(out.msg("app:assistant", "after")))
+		assert.Equal(t, "done", out.next(t))
+		assert.False(t, warmCalled)
+	})
+}

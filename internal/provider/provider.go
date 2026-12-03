@@ -116,6 +116,14 @@ type Provider interface {
 	Close() error
 }
 
+// Warmer is an optional interface implemented by providers that can pre-warm
+// a long-lived backend process and load a conversation session before the user
+// sends their next message (for example, when entering Drive Mode). If Warm
+// starts a new session, it returns the session ID so callers can persist it.
+type Warmer interface {
+	Warm(ctx context.Context, req Request) (string, error)
+}
+
 // ErrUnavailable marks errors where retrying on a different provider makes
 // sense: usage or rate limits, overload, expired login, connection failures,
 // or a crashed backend process.

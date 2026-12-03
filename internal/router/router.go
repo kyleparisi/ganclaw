@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -48,6 +49,7 @@ type Message struct {
 	AppInboxIDs []int64
 	// Batch marks ordinary chat messages that may share a turn with queued messages.
 	Batch           bool
+	warm            bool
 	attachmentNotes *string
 	// ChatKey identifies the conversation, e.g. "telegram:<bot>:<chat>".
 	ChatKey string
@@ -114,6 +116,9 @@ type Config struct {
 	Store  *store.Store
 	// Run executes a turn, typically (*provider.Chain).Run.
 	Run func(ctx context.Context, sessions provider.Sessions, req provider.Request) (string, provider.Result, error)
+	// Warm pre-warms a provider and session before a turn, typically
+	// (*provider.Chain).Warm. Optional.
+	Warm func(ctx context.Context, sessions provider.Sessions, req provider.Request) (string, error)
 	// Status reports provider status for /status, typically
 	// (*provider.Chain).Status. Optional.
 	Status func(ctx context.Context) []provider.Status
@@ -141,9 +146,20 @@ type Router struct {
 	notifyMu      sync.Mutex
 	queues        map[string]chan Message
 	active        map[string]context.CancelCauseFunc // running turn per chat
+	warming       map[string]bool                    // active pre-warm per chat
 	runs          map[string]ActiveRun
 	onRunsChanged func([]ActiveRun)
 	wg            sync.WaitGroup
+}
+
+// WarmRequest asks the router to pre-warm a chat's preferred provider and
+// session in the background before the next user message arrives.
+type WarmRequest struct {
+	ChatKey        string
+	Agent          string
+	Provider       string
+	PreferProvider string
+	Settings       provider.Settings
 }
 
 // New returns a router whose workers stop when ctx is cancelled.
@@ -169,6 +185,7 @@ func New(ctx context.Context, cfg Config) *Router {
 		ctx:           ctx,
 		queues:        map[string]chan Message{},
 		active:        map[string]context.CancelCauseFunc{},
+		warming:       map[string]bool{},
 		runs:          map[string]ActiveRun{},
 		onRunsChanged: cfg.OnRunsChanged,
 	}
@@ -216,6 +233,57 @@ func (r *Router) Submit(m Message) bool {
 	}
 }
 
+// Warm queues a silent, non-blocking pre-warm on w.ChatKey's worker if the
+// chat is currently idle and Warm is configured. It returns false only if the
+// router is shutting down or the agent is unknown.
+func (r *Router) Warm(w WarmRequest) bool {
+	if r.ctx.Err() != nil {
+		return false
+	}
+	if _, ok := r.cfg.Agents[w.Agent]; !ok {
+		return false
+	}
+	if r.cfg.Warm == nil {
+		return true
+	}
+	r.mu.Lock()
+	if r.ctx.Err() != nil {
+		r.mu.Unlock()
+		return false
+	}
+	if r.active[w.ChatKey] != nil || r.warming[w.ChatKey] {
+		r.mu.Unlock()
+		return true
+	}
+	q, ok := r.queues[w.ChatKey]
+	if ok && len(q) > 0 {
+		r.mu.Unlock()
+		return true
+	}
+	if !ok {
+		q = make(chan Message, r.cfg.QueueSize)
+		r.queues[w.ChatKey] = q
+		r.wg.Add(1)
+		go r.worker(w.ChatKey, q)
+	}
+	select {
+	case q <- Message{
+		ChatKey:        w.ChatKey,
+		Agent:          w.Agent,
+		Provider:       w.Provider,
+		PreferProvider: w.PreferProvider,
+		Settings:       w.Settings,
+		warm:           true,
+	}:
+		r.warming[w.ChatKey] = true
+		r.mu.Unlock()
+		return true
+	default:
+		r.mu.Unlock()
+		return true
+	}
+}
+
 // Wait blocks until all workers have exited (after ctx is cancelled).
 func (r *Router) Wait() { r.wg.Wait() }
 
@@ -246,6 +314,7 @@ func (r *Router) worker(key string, q chan Message) {
 		case <-r.ctx.Done():
 			r.mu.Lock()
 			delete(r.queues, key)
+			delete(r.warming, key)
 			r.mu.Unlock()
 			r.drainQueueRuns(q)
 			return
@@ -266,7 +335,7 @@ func (r *Router) worker(key string, q chan Message) {
 
 // batchable excludes callers with individual cancellation or task outcomes.
 func batchable(m Message) bool {
-	return m.Batch && m.Ctx == nil && m.TaskID == "" && m.Provider == "" && !m.ReadOnly && m.Instructions == "" && (m.Fetch != nil || command(m.Text) == "")
+	return m.Batch && !m.warm && m.Ctx == nil && m.TaskID == "" && m.Provider == "" && !m.ReadOnly && m.Instructions == "" && (m.Fetch != nil || command(m.Text) == "")
 }
 
 // sameBatchSettings reports whether two queued messages share the same routing
@@ -375,6 +444,10 @@ func HelpText() string {
 }
 
 func (r *Router) process(m Message) {
+	if m.warm {
+		r.processWarm(m)
+		return
+	}
 	log := r.log.With("chat", m.ChatKey, "agent", m.Agent)
 	tctx, cancelTimeout := context.WithTimeout(r.ctx, r.cfg.TurnTimeout)
 	defer cancelTimeout()
@@ -614,6 +687,65 @@ func (r *Router) process(m Message) {
 	reply(text)
 	result.Provider = used
 	result.Err = errors.Join(result.Err, r.sendMedia(ctx, log, m, a.Workspace, media))
+}
+
+func (r *Router) processWarm(m Message) {
+	defer func() {
+		r.mu.Lock()
+		delete(r.warming, m.ChatKey)
+		r.mu.Unlock()
+	}()
+	if r.cfg.Warm == nil || r.ctx.Err() != nil {
+		return
+	}
+	a, ok := r.cfg.Agents[m.Agent]
+	if !ok {
+		return
+	}
+
+	log := r.log.With("chat", m.ChatKey, "agent", m.Agent)
+	ctx, cancel := context.WithTimeout(r.ctx, 20*time.Second)
+	defer cancel()
+
+	sessions, err := r.cfg.Store.Sessions(ctx, m.ChatKey)
+	if err != nil {
+		log.Warn("prewarm load sessions failed", "err", err)
+		return
+	}
+	before := maps.Clone(sessions)
+	instructions, err := a.Instructions()
+	if err != nil {
+		log.Warn("prewarm load instructions failed", "err", err)
+		return
+	}
+	if instructions != "" {
+		instructions += "\n\n"
+	}
+	instructions += turnBudgetInstructions(r.cfg.TurnTimeout, false)
+	settings := a.Settings.WithOverrides(m.Settings)
+
+	start := time.Now()
+	prov, err := r.cfg.Warm(ctx, sessions, provider.Request{
+		Cwd:            a.Workspace,
+		Instructions:   instructions,
+		Settings:       settings,
+		Provider:       m.Provider,
+		PreferProvider: m.PreferProvider,
+	})
+	if !maps.Equal(before, sessions) {
+		sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		if serr := r.cfg.Store.SaveSessions(sctx, m.ChatKey, sessions); serr != nil {
+			log.Error("save prewarmed sessions", "err", serr)
+		}
+		scancel()
+	}
+	if err != nil {
+		log.Warn("prewarm failed", "provider", prov, "duration", time.Since(start), "err", err)
+		return
+	}
+	if prov != "" {
+		log.Info("session prewarmed", "provider", prov, "duration", time.Since(start))
+	}
 }
 
 // turnBudgetInstructions guides agents to keep work within the turn timeout.
