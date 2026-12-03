@@ -8,14 +8,14 @@ enum MacDriveCopy {
         switch phase {
         case .speaking: return "\(name) IS TALKING"
         case .thinking: return "\(name) IS THINKING"
-        case _ where muted: return "PAUSED"
+        case _ where muted: return "MUTED"
         case .listening: return heardEmpty ? "LISTENING" : "HEARING YOU"
         case .idle: return "READY"
         }
     }
 
     static func subtitle(phase: DrivePhase, muted: Bool) -> String {
-        if muted { return "Mic paused · click Resume or press Space" }
+        if muted { return "Mic muted · click Unmute or press Space" }
         guard phase == .speaking else { return "Always listening · just talk" }
         return "Your turn when it's done · click Stop to skip"
     }

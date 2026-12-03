@@ -12,7 +12,7 @@ final class MacDriveCopyTests: XCTestCase {
         )
         XCTAssertEqual(
             MacDriveCopy.phaseTitle(phase: .listening, muted: true, agent: "support", heardEmpty: true),
-            "PAUSED"
+            "MUTED"
         )
         XCTAssertEqual(
             MacDriveCopy.phaseTitle(phase: .thinking, muted: true, agent: "sales-ops", heardEmpty: true),
@@ -35,7 +35,7 @@ final class MacDriveCopyTests: XCTestCase {
         )
         XCTAssertEqual(
             MacDriveCopy.subtitle(phase: .listening, muted: true),
-            "Mic paused · click Resume or press Space"
+            "Mic muted · click Unmute or press Space"
         )
         XCTAssertEqual(
             MacDriveCopy.subtitle(phase: .speaking, muted: false),

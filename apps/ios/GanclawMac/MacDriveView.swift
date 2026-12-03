@@ -349,14 +349,14 @@ private struct MacPrimaryVoiceButton: View {
     var body: some View {
         VStack(spacing: 6) {
             CButton("drive.mute", action: action) {
-                Image(systemName: muted ? "mic.fill" : "pause.fill")
+                Image(systemName: muted ? "mic.slash.fill" : "mic.fill")
                     .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(muted ? Theme.amberText : .white)
+                    .foregroundStyle(muted ? Theme.red : .white)
                     .frame(width: 60, height: 60)
                     .background(fillColor, in: Circle())
-                    .overlay(Circle().strokeBorder(muted ? Theme.amber : Color.clear, lineWidth: 2))
+                    .overlay(Circle().strokeBorder(muted ? Theme.red.opacity(0.65) : Color.clear, lineWidth: 2))
                     .shadow(
-                        color: muted ? Theme.amber.opacity(0.18) : Theme.blue.opacity(0.28),
+                        color: muted ? Theme.red.opacity(0.16) : Theme.blue.opacity(0.28),
                         radius: hovering ? 12 : 8,
                         y: 3
                     )
@@ -365,13 +365,13 @@ private struct MacPrimaryVoiceButton: View {
             .buttonStyle(.plain)
             .keyboardShortcut(.space, modifiers: [])
             .onHover { hovering = $0 }
-            .accessibilityLabel(muted ? "Resume listening" : "Pause listening")
-            .accessibilityValue(muted ? "paused" : "listening")
+            .accessibilityLabel(muted ? "Unmute microphone" : "Mute microphone")
+            .accessibilityValue(muted ? "muted" : "unmuted")
 
             VStack(spacing: 1) {
-                Text(muted ? "Resume" : "Pause")
+                Text(muted ? "Unmute" : "Mute")
                     .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(Theme.ink)
+                    .foregroundStyle(muted ? Theme.red : Theme.ink)
                 Text("Space")
                     .font(.system(size: 10.5))
                     .foregroundStyle(Theme.muted)
@@ -382,7 +382,7 @@ private struct MacPrimaryVoiceButton: View {
 
     private var fillColor: Color {
         if muted {
-            return hovering ? Theme.amber.opacity(0.26) : Theme.amberChip
+            return hovering ? Theme.red.opacity(0.18) : Theme.redSoft
         }
         return hovering ? Theme.blue.opacity(0.9) : Theme.blue
     }
@@ -427,7 +427,7 @@ struct MacWaveform: View {
         }
         .frame(width: size + 36, height: size + 36)
         .accessibilityElement()
-        .accessibilityLabel(phase == .speaking ? "Agent is speaking" : phase == .thinking ? "Agent is thinking" : muted ? "Microphone paused" : "Listening")
+        .accessibilityLabel(phase == .speaking ? "Agent is speaking" : phase == .thinking ? "Agent is thinking" : muted ? "Microphone muted" : "Listening")
     }
 
     private var still: Bool {
