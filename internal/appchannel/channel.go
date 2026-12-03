@@ -28,6 +28,7 @@ import (
 	"github.com/kyleparisi/ganclaw/internal/provider"
 	"github.com/kyleparisi/ganclaw/internal/router"
 	"github.com/kyleparisi/ganclaw/internal/store"
+	"github.com/kyleparisi/ganclaw/internal/tts"
 )
 
 // MaxFileSize caps uploads and files agents send to the app.
@@ -40,7 +41,9 @@ const RestartNoticeText = "ganclaw restarted — sessions may be broken. Use /ne
 // Channel serves the app API and delivers agent replies into app threads.
 type Channel struct {
 	// Push is nil unless APNs is configured. Delivery failures never fail a reply.
-	Push   func(context.Context, store.AppPush, store.AppMessage) (bool, error)
+	Push func(context.Context, store.AppPush, store.AppMessage) (bool, error)
+	// TTS synthesizes spoken audio for native app clients. Nil when disabled.
+	TTS    func(context.Context, string) (tts.Audio, error)
 	Agents map[string]agent.Agent
 	Store  *store.Store
 	// Submit queues a turn, typically (*router.Router).Submit.

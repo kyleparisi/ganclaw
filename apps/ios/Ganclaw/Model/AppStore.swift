@@ -24,6 +24,13 @@ final class AppStore {
     @ObservationIgnored private var announcements: [Announcement] = []
     private struct Announcement { var thread: String; var id: Int64; var text: String }
     @ObservationIgnored private var announced: Set<Int64> = []
+    @ObservationIgnored private var ttsTask: Task<Void, Never>?
+    @ObservationIgnored private var speechGeneration = 0
+    @ObservationIgnored private var ttsQuotaBackoffUntil: Date?
+    /// Overridable in tests to drive server TTS synthesis deterministically.
+    @ObservationIgnored var synthesizeTTS: ((String) async throws -> Data)?
+    /// Overridable in tests to inject a custom URLSession-backed APIClient.
+    @ObservationIgnored var makeClient: (URL, String) -> APIClient = { APIClient(baseURL: $0, token: $1) }
 
     init(platform: Platform) {
         self.platform = platform
@@ -72,6 +79,9 @@ final class AppStore {
     var api: APIClient? { client }
 
     func setSpeechPreferences(_ preferences: SpeechPreferences) {
+        if preferences.useServerTTS != state.speechPreferences.useServerTTS {
+            ttsQuotaBackoffUntil = nil
+        }
         send(.speechPreferences(preferences))
         platform.speech.savePreferences(preferences)
     }
@@ -81,16 +91,103 @@ final class AppStore {
         platform.device.savePredictiveText(enabled)
     }
 
-    func previewVoice() {
-        platform.speech.speak("Hello. This is how your agent replies will sound.") {}
+    func stopSpeaking() {
+        speechGeneration += 1
+        ttsTask?.cancel()
+        ttsTask = nil
+        platform.speech.stopSpeaking()
     }
 
-    /// Selects a voice ("" for the system default) and plays it.
+    func previewVoice() {
+        ttsQuotaBackoffUntil = nil
+        speak("Hello. This is how your agent replies will sound.") {}
+    }
+
+    /// Selects an on-device voice ("" for the system default) and plays it.
     func chooseVoice(_ id: String) {
         var value = state.speechPreferences
         value.voiceID = id
         setSpeechPreferences(value)
-        previewVoice()
+        speak("Hello. This is how your agent replies will sound.", preferServerTTS: false) {}
+    }
+
+    private func shouldUseServerTTS(preferServerTTS: Bool) -> Bool {
+        guard preferServerTTS,
+              state.serverTTSAvailable,
+              state.speechPreferences.useServerTTS,
+              synthesizeTTS != nil || client != nil else { return false }
+        if let until = ttsQuotaBackoffUntil, Date() < until { return false }
+        return true
+    }
+
+    private func speak(_ text: String, preferServerTTS: Bool = true, done: @escaping () -> Void) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            done()
+            return
+        }
+        speechGeneration += 1
+        let gen = speechGeneration
+        ttsTask?.cancel()
+        ttsTask = nil
+
+        guard shouldUseServerTTS(preferServerTTS: preferServerTTS) else {
+            platform.speech.speak(trimmed) { [weak self] in
+                guard let self, self.speechGeneration == gen else { return }
+                done()
+            }
+            return
+        }
+
+        // Stop any earlier speech immediately while fetching the new clip.
+        platform.speech.stopSpeaking()
+
+        let fetcher: (String) async throws -> Data
+        if let custom = synthesizeTTS {
+            fetcher = custom
+        } else if let client {
+            fetcher = { try await client.synthesizeSpeech(text: $0) }
+        } else {
+            platform.speech.speak(trimmed) { [weak self] in
+                guard let self, self.speechGeneration == gen else { return }
+                done()
+            }
+            return
+        }
+
+        ttsTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let audio = try await fetcher(trimmed)
+                guard !Task.isCancelled, self.speechGeneration == gen else { return }
+                self.ttsTask = nil
+                self.platform.speech.playAudio(audio) { [weak self] succeeded in
+                    guard let self, self.speechGeneration == gen else { return }
+                    if succeeded {
+                        done()
+                    } else {
+                        self.platform.speech.speak(trimmed) { [weak self] in
+                            guard let self, self.speechGeneration == gen else { return }
+                            done()
+                        }
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled, self.speechGeneration == gen else { return }
+                self.ttsTask = nil
+                if let apiError = error as? APIError {
+                    if apiError.code == "tts_quota_exceeded" {
+                        self.ttsQuotaBackoffUntil = Date().addingTimeInterval(600)
+                    } else if apiError.code == "tts_disabled" {
+                        self.send(.serverCapabilitiesLoaded(ServerCapabilities(tts: false)))
+                    }
+                }
+                self.platform.speech.speak(trimmed) { [weak self] in
+                    guard let self, self.speechGeneration == gen else { return }
+                    done()
+                }
+            }
+        }
     }
 
     // MARK: Pairing
@@ -126,13 +223,18 @@ final class AppStore {
     }
 
     func connect(_ c: Credentials) {
-        client = APIClient(baseURL: c.server, token: c.token)
+        client = makeClient(c.server, c.token)
         send(.paired(server: c.server, deviceName: c.deviceName))
         events.connect(client!)
         // Loading agents never waits on notification setup.
         Task {
             if let commands = try? await client?.commands(), self.client?.baseURL == c.server, self.client?.token == c.token {
                 send(.commandsLoaded(commands))
+            }
+        }
+        Task {
+            if let me = try? await client?.me(), self.client?.baseURL == c.server, self.client?.token == c.token {
+                send(.serverCapabilitiesLoaded(me.capabilities ?? ServerCapabilities()))
             }
         }
         Task { await syncNotifications() }
@@ -155,7 +257,8 @@ final class AppStore {
         }
         events.disconnect()
         platform.speech.stopListening()
-        platform.speech.stopSpeaking()
+        stopSpeaking()
+        ttsQuotaBackoffUntil = nil
         client = nil
         platform.keychain.clear()
         attachmentData = [:]
@@ -200,16 +303,22 @@ final class AppStore {
             async let agents = client.agents()
             async let jobs = client.jobs()
             async let runs = client.activeRuns()
+            async let me = client.me()
             let (a, j) = try await (agents, jobs)
             let r = try? await runs
+            let m = try? await me
+            guard self.client?.baseURL == client.baseURL, self.client?.token == client.token else { return }
             send(.agentsLoaded(a))
-            await platform.notifications.setBadge(state.totalUnread)
             send(.jobsLoaded(j))
             // Don't let a slower HTTP snapshot overwrite a newer WebSocket runs event.
             if let r, runsEventGeneration == runsGen { send(.activeRunsLoaded(r)) }
+            if let m { send(.serverCapabilitiesLoaded(m.capabilities ?? ServerCapabilities())) }
             send(.banner(nil))
+            await platform.notifications.setBadge(state.totalUnread)
+            guard self.client?.baseURL == client.baseURL, self.client?.token == client.token else { return }
             for case .thread(let name) in state.path { await loadThread(name) }
         } catch {
+            guard self.client?.baseURL == client.baseURL, self.client?.token == client.token else { return }
             fail(error)
         }
     }
@@ -372,7 +481,7 @@ final class AppStore {
 
     func startDrive(_ agent: String?) async {
         guard let agent = agent ?? state.sortedAgents.first?.name else { return }
-        platform.speech.stopSpeaking()
+        stopSpeaking()
         send(.driveStart(agent))
         do {
             try await platform.speech.requestAccess()
@@ -391,7 +500,7 @@ final class AppStore {
     func exitDrive() {
         announcements = []
         platform.speech.stopListening()
-        platform.speech.stopSpeaking()
+        stopSpeaking()
         platform.device.setIdleTimerDisabled(false)
         send(.driveExit)
     }
@@ -408,12 +517,12 @@ final class AppStore {
     func repeatLastAnswer() {
         guard state.drive.active, let a = state.drive.lastAnswer else { return }
         send(.drivePhase(.speaking))
-        platform.speech.speak(a) { [weak self] in self?.spokeReply() }
+        speak(a) { [weak self] in self?.spokeReply() }
     }
 
     func stopDriveSpeaking() {
         announcements = []
-        platform.speech.stopSpeaking()
+        stopSpeaking()
         if state.drive.active, state.drive.phase == .speaking {
             send(.drivePhase(.listening))
         }
@@ -425,7 +534,7 @@ final class AppStore {
 
     private func heard(_ text: String, final: Bool) {
         let d = state.drive
-        guard d.active, !d.muted, d.phase != .speaking, !platform.speech.isSpeaking(), let agent = d.agent else { return }
+        guard d.active, !d.muted, d.phase != .speaking, ttsTask == nil, !platform.speech.isSpeaking(), let agent = d.agent else { return }
         if !final {
             if d.phase == .idle { send(.drivePhase(.listening)) }
             send(.driveHeard(text))
@@ -456,7 +565,7 @@ final class AppStore {
         let (spoken, details) = m.spokenPart
         let answer = spoken.isEmpty ? "Done." : spoken
         send(.driveAnswered(answer, details: details || !m.files.isEmpty || !m.actions.isEmpty))
-        platform.speech.speak(answer) { [weak self] in self?.spokeReply() }
+        speak(answer) { [weak self] in self?.spokeReply() }
         Task { await markRead(m.thread, through: m.id, heard: true) }
     }
 
@@ -476,7 +585,7 @@ final class AppStore {
         guard state.drive.active, state.drive.phase == .listening, !announcements.isEmpty else { return }
         let next = announcements.removeFirst()
         send(.drivePhase(.speaking))
-        platform.speech.speak(next.text) { [weak self] in self?.spokeReply() }
+        speak(next.text) { [weak self] in self?.spokeReply() }
         Task { await markRead(next.thread, through: next.id, heard: true) }
     }
 

@@ -375,3 +375,97 @@ browser_server = "chrome_build"
 		require.NoError(t, err)
 	})
 }
+
+func TestTTSConfig(t *testing.T) {
+	subject := Load
+
+	t.Run("Disabled when omitted", func(t *testing.T) {
+		cfg, err := subject(writeConfig(t, validConfig))
+		require.NoError(t, err)
+		assert.False(t, cfg.TTS.Enabled())
+		assert.Zero(t, cfg.TTS)
+	})
+
+	t.Run("Applies ElevenLabs free-tier defaults when enabled", func(t *testing.T) {
+		cfg, err := subject(writeConfig(t, validConfig+`
+[tts]
+provider = "elevenlabs"
+api_key_env = "GANCLAW_ELEVENLABS_API_KEY"
+voice_id = "JBFqnCBsd6RMkjVDRZzb"
+`))
+		require.NoError(t, err)
+		assert.True(t, cfg.TTS.Enabled())
+		assert.Equal(t, "elevenlabs", cfg.TTS.Provider)
+		assert.Equal(t, "GANCLAW_ELEVENLABS_API_KEY", cfg.TTS.APIKeyEnv)
+		assert.Equal(t, "JBFqnCBsd6RMkjVDRZzb", cfg.TTS.VoiceID)
+		assert.Equal(t, "eleven_flash_v2_5", cfg.TTS.Model)
+		assert.Equal(t, "mp3_44100_128", cfg.TTS.OutputFormat)
+		assert.Equal(t, 15*time.Second, cfg.TTS.Timeout.Duration)
+	})
+
+	t.Run("Allows overriding model, output_format and timeout", func(t *testing.T) {
+		cfg, err := subject(writeConfig(t, validConfig+`
+[tts]
+provider = "elevenlabs"
+api_key_env = "GANCLAW_ELEVENLABS_API_KEY"
+voice_id = "voice_1"
+model = "eleven_turbo_v2_5"
+output_format = "mp3_22050_32"
+timeout = "8s"
+`))
+		require.NoError(t, err)
+		assert.Equal(t, "eleven_turbo_v2_5", cfg.TTS.Model)
+		assert.Equal(t, "mp3_22050_32", cfg.TTS.OutputFormat)
+		assert.Equal(t, 8*time.Second, cfg.TTS.Timeout.Duration)
+	})
+
+	t.Run("Rejects other tts keys when provider is omitted", func(t *testing.T) {
+		_, err := subject(writeConfig(t, validConfig+`
+[tts]
+voice_id = "voice_1"
+`))
+		assert.ErrorContains(t, err, "tts: provider is required")
+	})
+
+	t.Run("Rejects unknown provider and missing required fields", func(t *testing.T) {
+		_, err := subject(writeConfig(t, validConfig+`
+[tts]
+provider = "unknown"
+`))
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `tts: unknown provider "unknown"`)
+		assert.ErrorContains(t, err, "tts: api_key_env is required")
+		assert.ErrorContains(t, err, "tts: voice_id is required")
+	})
+
+	t.Run("Rejects unsafe voice_id and negative timeout", func(t *testing.T) {
+		_, err := subject(writeConfig(t, validConfig+`
+[tts]
+provider = "elevenlabs"
+api_key_env = "GANCLAW_ELEVENLABS_API_KEY"
+voice_id = "../secret"
+timeout = "-1s"
+`))
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "tts: voice_id must contain only")
+		assert.ErrorContains(t, err, "tts: timeout must not be negative")
+	})
+}
+
+func TestTTSAPIKey(t *testing.T) {
+	subject := TTS{Provider: "elevenlabs", APIKeyEnv: "GANCLAW_ELEVENLABS_API_KEY", VoiceID: "voice_1"}
+
+	t.Run("Reads and trims the named environment variable", func(t *testing.T) {
+		key, err := subject.APIKey(func(k string) string {
+			assert.Equal(t, "GANCLAW_ELEVENLABS_API_KEY", k)
+			return "  sk_example_123\n"
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "sk_example_123", key)
+	})
+
+	t.Run("Empty variable is an error naming the variable", func(t *testing.T) {
+		_, err := subject.APIKey(func(string) string { return "  " })
+		assert.ErrorContains(t, err, "GANCLAW_ELEVENLABS_API_KEY is empty")
+	})
+}
