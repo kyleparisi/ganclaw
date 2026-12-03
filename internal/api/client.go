@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 
 	"github.com/kyleparisi/ganclaw/internal/provider"
 	"github.com/kyleparisi/ganclaw/internal/store"
@@ -131,6 +132,25 @@ func (c *Client) Tasks(ctx context.Context, id, agent string) (TasksResponse, er
 		}
 		out.Tasks = []store.Task{task}
 		return out, nil
+	}
+	err := c.do(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+// Messages returns the most recent app conversation messages (oldest first),
+// optionally filtered to one agent thread. A zero limit uses the server default (1).
+func (c *Client) Messages(ctx context.Context, agent string, limit int) (MessagesResponse, error) {
+	var out MessagesResponse
+	q := url.Values{}
+	if agent != "" {
+		q.Set("agent", agent)
+	}
+	if limit != 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	path := "/v1/messages"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
 	}
 	err := c.do(ctx, http.MethodGet, path, nil, &out)
 	return out, err

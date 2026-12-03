@@ -6,7 +6,9 @@ package agenttools
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -25,6 +27,7 @@ type Deps struct {
 	Followups        func(context.Context, string, bool) ([]store.Followup, error)
 	CancelFollowup   func(context.Context, string) (store.Followup, error)
 	Tasks            func(context.Context, string, string) (api.TasksResponse, error)
+	Messages         func(context.Context, string, int) (api.MessagesResponse, error)
 	Send             func(ctx context.Context, req api.SendRequest) (api.SendResponse, error)
 	Run              func(ctx context.Context, req api.RunRequest) (api.RunResponse, error)
 	Agents           func(ctx context.Context) (api.AgentsResponse, error)
@@ -177,6 +180,37 @@ func NewServer(d Deps, version string) *mcp.Server {
 		out, err := d.Tasks(ctx, in.TaskID, in.Agent)
 		return nil, out, err
 	})
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "last_message",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		Description: "Read the last message (or last N messages) from app conversation history, ordered oldest to newest. Defaults to count=1 (max 50). Optionally filter by agent thread; omit agent to read the most recent messages across all agent threads. Excludes scheduled job runs, private task mirrors, quiet system notices, and in-progress streaming placeholders.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in LastMessageIn) (*mcp.CallToolResult, api.MessagesResponse, error) {
+		if d.Messages == nil {
+			return nil, api.MessagesResponse{}, errors.New("message history unavailable")
+		}
+		agentName := strings.TrimSpace(in.Agent)
+		if strings.Contains(agentName, ":") {
+			return nil, api.MessagesResponse{}, errors.New("agent must be a bare agent name")
+		}
+		count := in.Count
+		if count == 0 {
+			if hasField(req, "count") {
+				return nil, api.MessagesResponse{}, fmt.Errorf("count must be between 1 and %d", store.MaxRecentAppMessages)
+			}
+			count = 1
+		}
+		if count < 1 || count > store.MaxRecentAppMessages {
+			return nil, api.MessagesResponse{}, fmt.Errorf("count must be between 1 and %d", store.MaxRecentAppMessages)
+		}
+		out, err := d.Messages(ctx, agentName, count)
+		if err != nil {
+			return nil, api.MessagesResponse{}, err
+		}
+		if out.Messages == nil {
+			out.Messages = []store.AppMessage{}
+		}
+		return nil, out, nil
+	})
 	mcp.AddTool(s, &mcp.Tool{Name: "list_open_items", Description: "List persistent todos and external dependencies. Use done=true to find completed items.", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
 		Done bool `json:"done,omitempty"`
 	}) (*mcp.CallToolResult, struct {
@@ -262,6 +296,26 @@ func NewServer(d Deps, version string) *mcp.Server {
 		return nil, out, err
 	})
 	return s
+}
+
+// LastMessageIn uses plain int rather than *int so MCP JSON Schema emits
+// type "integer" instead of a nullable union; hasField distinguishes an
+// explicit 0 from an omitted count.
+type LastMessageIn struct {
+	Agent string `json:"agent,omitempty" jsonschema:"optional agent thread name (see list_agents); omit to return the most recent app messages across all agent threads"`
+	Count int    `json:"count,omitempty" jsonschema:"number of recent messages to return; defaults to 1 (max 50)"`
+}
+
+func hasField(req *mcp.CallToolRequest, field string) bool {
+	if req == nil || req.Params == nil || len(req.Params.Arguments) == 0 {
+		return false
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(req.Params.Arguments, &raw); err != nil {
+		return false
+	}
+	_, ok := raw[field]
+	return ok
 }
 
 type ScheduleFollowupIn struct {
