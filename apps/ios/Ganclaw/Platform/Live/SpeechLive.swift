@@ -10,6 +10,7 @@ extension SpeechClient {
             listen: { try engine.listen($0) },
             stopListening: { engine.stopListening() },
             speak: { engine.speak($0, done: $1) },
+            playAudio: { engine.playAudio($0, done: $1) },
             stopSpeaking: { engine.stopSpeaking() },
             voices: {
                 let all = AVSpeechSynthesisVoice.speechVoices()
@@ -33,11 +34,12 @@ extension SpeechClient {
 /// queue, so each is a @Sendable closure that hops to the main actor
 /// explicitly; none may inherit this class's isolation.
 @MainActor
-private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
+private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
     private let check: CapabilityCheck
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private let audio = AVAudioEngine()
     private let synth = AVSpeechSynthesizer()
+    private var player: AVAudioPlayer?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var silenceTimer: Timer?
@@ -53,14 +55,17 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
     private var restarts = RecognitionRestarts()
     private var latest = ""
     private var onHeard: ((String, Bool) -> Void)?
-    private var speakingDone: (() -> Void)?
-    private var utterance: ObjectIdentifier?
+    private var speakingDone: ((Bool) -> Void)?
+    private var playbackID = 0
+    private var activePlaybackID: Int?
+    private var utteranceIDs: [ObjectIdentifier: Int] = [:]
     var isSpeaking: Bool { gate.speaking }
     /// Set while a playback-only session is active (or being activated).
     private var outputActive = false
     private var releaseTimer: Timer?
-    /// An utterance waiting for the playback session before it's spoken.
+    /// An utterance or audio player waiting for the playback session before it starts.
     private var pending: AVSpeechUtterance?
+    private var pendingPlayer: AVAudioPlayer?
     /// Audio session changes, in order, off the main thread.
     private nonisolated static let sessionQueue = DispatchQueue(label: "ganclaw.audio-session", qos: .userInitiated)
 
@@ -136,7 +141,10 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
         #if os(iOS)
         try Self.sessionQueue.sync {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker, .duckOthers])
+            // Use .default mode instead of .voiceChat to avoid forced telephony EQ
+            // on speaker/wired/A2DP playback while preserving .allowBluetooth for
+            // Bluetooth headset microphones and AVAudioEngine voice processing below.
+            try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker, .duckOthers])
             try session.setActive(true, options: .notifyOthersOnDeactivation)
         }
         #endif
@@ -214,7 +222,7 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
         case .began:
             teardownTask()
             stopAudio()
-            if utterance != nil {
+            if activePlaybackID != nil {
                 stopSpeaking()
             } else if onHeard != nil {
                 // Apple does not guarantee a matching .ended notification; keep
@@ -388,7 +396,7 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     func speak(_ text: String, done: @escaping () -> Void) {
-        stopSpeaking()
+        stopSpeaking(notify: false)
         gate.beginSpeaking()
         teardownTask() // the mic stays on; recognition pauses until playback + cooldown finish
         let u = AVSpeechUtterance(string: text)
@@ -396,9 +404,11 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
         if !settings.voiceID.isEmpty { u.voice = AVSpeechSynthesisVoice(identifier: settings.voiceID) }
         u.rate = settings.rate(default: AVSpeechUtteranceDefaultSpeechRate,
                                min: AVSpeechUtteranceMinimumSpeechRate, max: AVSpeechUtteranceMaximumSpeechRate)
-        speakingDone = done
-        let id = ObjectIdentifier(u)
-        utterance = id
+        playbackID += 1
+        let id = playbackID
+        activePlaybackID = id
+        utteranceIDs[ObjectIdentifier(u)] = id
+        speakingDone = { _ in done() }
         updateInterruptionObserver()
         armSpeakingWatchdog(id, after: 8)
         if audio.isRunning {
@@ -409,33 +419,74 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
-    private func speakPending(_ id: ObjectIdentifier) {
-        guard utterance == id, let u = pending else { return } // stopped or replaced meanwhile
+    func playAudio(_ data: Data, done: @escaping (Bool) -> Void) {
+        guard let audioPlayer = (try? AVAudioPlayer(data: data, fileTypeHint: AVFileType.mp3.rawValue)) ?? (try? AVAudioPlayer(data: data)),
+              audioPlayer.prepareToPlay() else {
+            done(false)
+            return
+        }
+        stopSpeaking(notify: false)
+        gate.beginSpeaking()
+        teardownTask() // the mic stays on; recognition pauses until playback + cooldown finish
+        audioPlayer.delegate = self
+        playbackID += 1
+        let id = playbackID
+        activePlaybackID = id
+        speakingDone = done
+        updateInterruptionObserver()
+        armSpeakingWatchdog(id, after: 8)
+        if audio.isRunning {
+            player = audioPlayer
+            if !audioPlayer.play() {
+                finishedSpeaking(id, playedAudio: false, succeeded: false)
+            }
+        } else {
+            pendingPlayer = audioPlayer
+            prepareOutput { [weak self] in self?.playPendingAudio(id) }
+        }
+    }
+
+    private func speakPending(_ id: Int) {
+        guard activePlaybackID == id, let u = pending else { return } // stopped or replaced meanwhile
         pending = nil
         armSpeakingWatchdog(id, after: 8)
         synth.speak(u)
     }
 
-    /// Safeguard against AVSpeechSynthesizer silently dropping its completion
-    /// callback (e.g. after an OS audio interruption). Never cuts off active
-    /// speech: while the synthesizer is still speaking, it simply re-arms.
-    private func armSpeakingWatchdog(_ id: ObjectIdentifier, after delay: TimeInterval) {
+    private func playPendingAudio(_ id: Int) {
+        guard activePlaybackID == id, let audioPlayer = pendingPlayer else { return }
+        pendingPlayer = nil
+        player = audioPlayer
+        armSpeakingWatchdog(id, after: 8)
+        if !audioPlayer.play() {
+            finishedSpeaking(id, playedAudio: false, succeeded: false)
+        }
+    }
+
+    /// Safeguard against AVSpeechSynthesizer or AVAudioPlayer silently dropping
+    /// its completion callback (e.g. after an OS audio interruption). Never cuts
+    /// off active playback: while speaking/playing, it simply re-arms.
+    private func armSpeakingWatchdog(_ id: Int, after delay: TimeInterval) {
         speakingWatchdog?.invalidate()
         speakingWatchdog = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { @Sendable [weak self] _ in
             Task { @MainActor in self?.checkSpeakingWatchdog(id) }
         }
     }
 
-    private func checkSpeakingWatchdog(_ id: ObjectIdentifier) {
-        guard id == utterance else { return }
-        if pending != nil || (synth.isSpeaking && !synth.isPaused) {
+    private func checkSpeakingWatchdog(_ id: Int) {
+        guard id == activePlaybackID else { return }
+        if pending != nil || pendingPlayer != nil || (synth.isSpeaking && !synth.isPaused) || (player?.isPlaying == true) {
             armSpeakingWatchdog(id, after: 5)
             return
         }
         if synth.isPaused || synth.isSpeaking { _ = synth.stopSpeaking(at: .immediate) }
-        finishedSpeaking(id, playedAudio: true)
+        if let activePlayer = player {
+            activePlayer.delegate = nil
+            activePlayer.stop()
+            player = nil
+        }
+        finishedSpeaking(id, playedAudio: true, succeeded: true)
     }
-
     /// Outside drive mode nothing has configured the audio session, and the
     /// default one is silenced by the ring/silent switch, so a reply or a
     /// voice sample played with the phone on silent made no sound. Speech
@@ -486,38 +537,93 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     func stopSpeaking() {
-        guard let id = utterance else { return }
+        stopSpeaking(notify: true)
+    }
+
+    private func stopSpeaking(notify: Bool) {
+        guard let id = activePlaybackID else { return }
+        var hadPendingOnly = false
+        var hadPlayer = false
         if pending != nil {
-            // Not handed to the synthesizer yet: end it the way a cancel
-            // would, on a later turn of the main actor.
             pending = nil
-            Task { @MainActor in self.finishedSpeaking(id, playedAudio: false) }
+            hadPendingOnly = true
+        }
+        if let queuedPlayer = pendingPlayer {
+            queuedPlayer.delegate = nil
+            pendingPlayer = nil
+            hadPendingOnly = true
+        }
+        if let activePlayer = player {
+            activePlayer.delegate = nil
+            activePlayer.stop()
+            player = nil
+            hadPlayer = true
+        }
+        let synthStopped = !hadPendingOnly && !hadPlayer && synth.stopSpeaking(at: .immediate)
+        if !notify {
+            speakingWatchdog?.invalidate()
+            speakingWatchdog = nil
+            activePlaybackID = nil
+            playbackID += 1
+            utteranceIDs.removeAll()
+            speakingDone = nil
             return
         }
-        // If AVSpeechSynthesizer is already idle (e.g. cancelled before audio
-        // started or finished without a delegate callback), still finish so
-        // recognition can never stay suspended forever.
-        if !synth.stopSpeaking(at: .immediate) {
-            Task { @MainActor in self.finishedSpeaking(id, playedAudio: true) }
+        if hadPendingOnly {
+            // Not handed to the synthesizer or player yet: end without cooldown
+            // on a later turn of the main actor, matching a delegate cancel.
+            Task { @MainActor in self.finishedSpeaking(id, playedAudio: false, succeeded: true) }
+        } else if hadPlayer || !synthStopped {
+            // AVAudioPlayer.stop() does not fire a delegate callback, and an
+            // already-idle synthesizer won't either: still finish so recognition
+            // can never stay suspended forever.
+            Task { @MainActor in self.finishedSpeaking(id, playedAudio: true, succeeded: true) }
         }
     }
 
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) {
-        let id = ObjectIdentifier(u)
-        Task { @MainActor in self.finishedSpeaking(id, playedAudio: true) }
+        let key = ObjectIdentifier(u)
+        Task { @MainActor in
+            guard let id = self.utteranceIDs.removeValue(forKey: key) else { return }
+            self.finishedSpeaking(id, playedAudio: true, succeeded: true)
+        }
     }
 
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didCancel u: AVSpeechUtterance) {
-        let id = ObjectIdentifier(u)
-        Task { @MainActor in self.finishedSpeaking(id, playedAudio: true) }
+        let key = ObjectIdentifier(u)
+        Task { @MainActor in
+            guard let id = self.utteranceIDs.removeValue(forKey: key) else { return }
+            self.finishedSpeaking(id, playedAudio: true, succeeded: true)
+        }
     }
 
-    /// Ignores the end of an utterance a newer one replaced.
-    private func finishedSpeaking(_ id: ObjectIdentifier, playedAudio: Bool) {
-        guard id == utterance else { return }
-        utterance = nil
+    nonisolated func audioPlayerDidFinishPlaying(_ p: AVAudioPlayer, successfully flag: Bool) {
+        let playerID = ObjectIdentifier(p)
+        Task { @MainActor in
+            guard let active = self.player, ObjectIdentifier(active) == playerID, let id = self.activePlaybackID else { return }
+            self.finishedSpeaking(id, playedAudio: true, succeeded: flag)
+        }
+    }
+
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ p: AVAudioPlayer, error: (any Error)?) {
+        let playerID = ObjectIdentifier(p)
+        Task { @MainActor in
+            guard let active = self.player, ObjectIdentifier(active) == playerID, let id = self.activePlaybackID else { return }
+            self.finishedSpeaking(id, playedAudio: true, succeeded: false)
+        }
+    }
+
+    /// Ignores the end of an utterance or audio clip a newer one replaced.
+    private func finishedSpeaking(_ id: Int, playedAudio: Bool, succeeded: Bool = true) {
+        guard id == activePlaybackID else { return }
+        activePlaybackID = nil
         speakingWatchdog?.invalidate()
         speakingWatchdog = nil
+        player?.delegate = nil
+        player = nil
+        pending = nil
+        pendingPlayer = nil
+        utteranceIDs.removeAll()
         let cooldown = playedAudio ? postSpeechCooldown() : 0
         let action = gate.finishSpeaking(at: Date(), cooldown: cooldown)
         apply(action)
@@ -525,7 +631,7 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate {
         updateInterruptionObserver()
         let done = speakingDone
         speakingDone = nil
-        done?()
+        done?(succeeded)
     }
 }
 

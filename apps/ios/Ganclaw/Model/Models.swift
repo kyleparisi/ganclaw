@@ -100,6 +100,17 @@ struct Device: Codable, Hashable {
     var name: String
 }
 
+struct ServerCapabilities: Codable, Equatable {
+    var tts: Bool = false
+
+    init(tts: Bool = false) { self.tts = tts }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tts = try c.decodeIfPresent(Bool.self, forKey: .tts) ?? false
+    }
+}
+
 /// A WebSocket event from /app/v1/events.
 struct ServerEvent: Codable, Equatable {
     var read: ReadState?

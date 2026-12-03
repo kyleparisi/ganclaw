@@ -72,6 +72,36 @@ struct APIClient {
         _ = try await send(request("DELETE", "/app/v1/me/push"), as: R.self)
     }
 
+    struct MeResult: Decodable {
+        var device: Device
+        var capabilities: ServerCapabilities?
+    }
+
+    func me() async throws -> MeResult {
+        try await send(request("GET", "/app/v1/me"), as: MeResult.self)
+    }
+
+    func synthesizeSpeech(text: String) async throws -> Data {
+        struct Body: Encodable { var text: String }
+        var r = request("POST", "/app/v1/tts")
+        r.timeoutInterval = 15
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.setValue("audio/mpeg", forHTTPHeaderField: "Accept")
+        r.httpBody = try JSON.encoder.encode(Body(text: text))
+        let (data, resp) = try await session.data(for: r)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            if let body = try? JSON.decoder.decode(APIErrorBody.self, from: data) {
+                throw APIError(status: status, code: body.error.code, message: body.error.message)
+            }
+            throw APIError(status: status, code: "failed", message: "Server returned HTTP \(status)")
+        }
+        guard !data.isEmpty else {
+            throw APIError(status: status, code: "empty_audio", message: "Server returned empty audio")
+        }
+        return data
+    }
+
     func unpair() async throws {
         struct R: Decodable { var ok: Bool }
         _ = try await send(request("DELETE", "/app/v1/me"), as: R.self)

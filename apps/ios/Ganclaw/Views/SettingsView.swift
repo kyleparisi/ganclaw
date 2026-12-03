@@ -50,6 +50,27 @@ struct VoiceSettingsView: View {
 
     var body: some View {
         Form {
+            if store.state.serverTTSAvailable {
+                Section {
+                    Toggle("Server neural voice", isOn: Binding(
+                        get: { preferences.useServerTTS },
+                        set: {
+                            var value = preferences
+                            value.useServerTTS = $0
+                            store.setSpeechPreferences(value)
+                        }
+                    ))
+                    .control("voice.serverTTS", action: {
+                        var value = preferences
+                        value.useServerTTS.toggle()
+                        store.setSpeechPreferences(value)
+                    })
+                } header: {
+                    Text("Server voice")
+                } footer: {
+                    Text("Uses the neural voice configured on your ganclaw server. Falls back automatically to the on-device voice if offline or over quota.")
+                }
+            }
             Section {
                 LabeledContent("Speaking speed", value: String(format: "%.2f×", preferences.speed))
                 Slider(value: Binding(get: { preferences.speed }, set: {
@@ -62,7 +83,7 @@ struct VoiceSettingsView: View {
                 CButton("voice.preview") { store.previewVoice() } label: {
                     Label("Play sample", systemImage: "play.fill")
                 }
-                CButton("voice.stop") { store.platform.speech.stopSpeaking() } label: {
+                CButton("voice.stop") { store.stopSpeaking() } label: {
                     Label("Stop sample", systemImage: "stop.fill")
                 }
             }
@@ -73,7 +94,7 @@ struct VoiceSettingsView: View {
                 }
                 ForEach(voices) { voice in row(id: voice.id, title: voice.name, detail: voice.detail) }
             } header: {
-                Text("Voice")
+                Text(store.state.serverTTSAvailable && preferences.useServerTTS ? "On-device fallback voice" : "Voice")
             } footer: {
                 Text("Tap a voice to hear it. Enhanced and Premium voices sound much better; download them in Settings › Accessibility › Spoken Content › Voices, then come back here.")
             }
@@ -87,7 +108,7 @@ struct VoiceSettingsView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { voices = store.platform.speech.voices() }
         }
-        .onDisappear { store.platform.speech.stopSpeaking() }
+        .onDisappear { store.stopSpeaking() }
     }
 
     private func row(id: String, title: String, detail: String = "") -> some View {

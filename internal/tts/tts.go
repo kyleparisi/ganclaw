@@ -1,0 +1,309 @@
+// Package tts synthesizes spoken audio using optional external providers.
+package tts
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	ProviderElevenLabs  = "elevenlabs"
+	DefaultBaseURL      = "https://api.elevenlabs.io"
+	DefaultModel        = "eleven_flash_v2_5"
+	DefaultOutputFormat = "mp3_44100_128"
+	DefaultTimeout      = 15 * time.Second
+	DefaultMaxTextRunes = 1000
+	MaxAudioBytes       = 10 << 20 // 10 MiB cap on upstream audio responses
+)
+
+// ErrorKind classifies synthesis failures so callers can map HTTP status codes
+// and decide whether to fall back or back off.
+type ErrorKind string
+
+const (
+	ErrBadRequest  ErrorKind = "bad_request"
+	ErrAuth        ErrorKind = "auth"
+	ErrQuota       ErrorKind = "quota"
+	ErrRateLimited ErrorKind = "rate_limited"
+	ErrTimeout     ErrorKind = "timeout"
+	ErrUpstream    ErrorKind = "upstream"
+)
+
+// Error is a classified synthesis error whose Message is safe to surface to
+// clients and logs (never containing API keys or raw upstream response bodies).
+type Error struct {
+	Kind       ErrorKind
+	StatusCode int
+	Message    string
+}
+
+func (e *Error) Error() string { return e.Message }
+
+// Audio holds synthesized speech bytes and their MIME content type.
+type Audio struct {
+	Data        []byte
+	ContentType string
+}
+
+// Config configures a TTS Client. Side effects (Do) can be replaced inline in tests.
+type Config struct {
+	Provider     string
+	APIKey       string
+	VoiceID      string
+	Model        string
+	OutputFormat string
+	BaseURL      string
+	Timeout      time.Duration
+	MaxTextRunes int
+	Do           func(*http.Request) (*http.Response, error)
+}
+
+// Client synthesizes text to audio via an external TTS provider.
+// Never log requests: their headers carry API credentials.
+type Client struct {
+	do           func(*http.Request) (*http.Response, error)
+	baseURL      string
+	apiKey       string
+	voiceID      string
+	model        string
+	outputFormat string
+	timeout      time.Duration
+	maxTextRunes int
+}
+
+// New validates cfg and builds a Client.
+func New(cfg Config) (*Client, error) {
+	if cfg.Provider != ProviderElevenLabs {
+		return nil, fmt.Errorf("tts: unsupported provider %q", cfg.Provider)
+	}
+	apiKey := strings.TrimSpace(cfg.APIKey)
+	if apiKey == "" {
+		return nil, errors.New("tts: api key is required")
+	}
+	if !ValidToken(cfg.VoiceID) {
+		return nil, errors.New("tts: voice_id must contain only letters, digits, - or _")
+	}
+	if cfg.OutputFormat != "" && !ValidToken(cfg.OutputFormat) {
+		return nil, errors.New("tts: output_format must contain only letters, digits, - or _")
+	}
+	if cfg.Timeout < 0 {
+		return nil, errors.New("tts: timeout must not be negative")
+	}
+	if cfg.MaxTextRunes < 0 {
+		return nil, errors.New("tts: max text length must not be negative")
+	}
+
+	model := cfg.Model
+	if model == "" {
+		model = DefaultModel
+	}
+	outputFormat := cfg.OutputFormat
+	if outputFormat == "" {
+		outputFormat = DefaultOutputFormat
+	}
+	baseURL := strings.TrimRight(cfg.BaseURL, "/")
+	if baseURL == "" {
+		baseURL = DefaultBaseURL
+	}
+	timeout := cfg.Timeout
+	if timeout == 0 {
+		timeout = DefaultTimeout
+	}
+	maxRunes := cfg.MaxTextRunes
+	if maxRunes == 0 {
+		maxRunes = DefaultMaxTextRunes
+	}
+	do := cfg.Do
+	if do == nil {
+		// Refuse redirects so xi-api-key is never forwarded to another host.
+		httpClient := &http.Client{
+			Timeout: timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		do = httpClient.Do
+	}
+
+	return &Client{
+		do:           do,
+		baseURL:      baseURL,
+		apiKey:       apiKey,
+		voiceID:      cfg.VoiceID,
+		model:        model,
+		outputFormat: outputFormat,
+		timeout:      timeout,
+		maxTextRunes: maxRunes,
+	}, nil
+}
+
+// ValidToken reports whether s is a non-empty identifier made of ASCII letters,
+// digits, hyphens or underscores, safe for URL path and query segments.
+func ValidToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !(r == '-' || r == '_' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+type elevenLabsRequest struct {
+	Text    string `json:"text"`
+	ModelID string `json:"model_id"`
+}
+
+// Synthesize converts text into spoken audio bytes.
+func (c *Client) Synthesize(ctx context.Context, text string) (Audio, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return Audio{}, &Error{Kind: ErrBadRequest, Message: "text is required"}
+	}
+	if utf8.RuneCountInString(text) > c.maxTextRunes {
+		return Audio{}, &Error{
+			Kind:    ErrBadRequest,
+			Message: fmt.Sprintf("text exceeds %d characters", c.maxTextRunes),
+		}
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	payload, err := json.Marshal(elevenLabsRequest{
+		Text:    text,
+		ModelID: c.model,
+	})
+	if err != nil {
+		return Audio{}, &Error{Kind: ErrUpstream, Message: "TTS request encoding failed"}
+	}
+
+	endpoint := c.baseURL + "/v1/text-to-speech/" + url.PathEscape(c.voiceID) +
+		"?output_format=" + url.QueryEscape(c.outputFormat)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return Audio{}, &Error{Kind: ErrUpstream, Message: "TTS request creation failed"}
+	}
+	req.Header.Set("xi-api-key", c.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "audio/mpeg")
+
+	resp, err := c.do(req)
+	if err != nil {
+		if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+			return Audio{}, context.Canceled
+		}
+		if isTimeout(err, reqCtx) {
+			return Audio{}, &Error{Kind: ErrTimeout, Message: "TTS request timed out"}
+		}
+		return Audio{}, &Error{Kind: ErrUpstream, Message: "TTS transport failed"}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return Audio{}, classifyStatus(resp.StatusCode, body)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxAudioBytes+1))
+	if err != nil {
+		if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+			return Audio{}, context.Canceled
+		}
+		if isTimeout(err, reqCtx) {
+			return Audio{}, &Error{Kind: ErrTimeout, Message: "TTS response timed out"}
+		}
+		return Audio{}, &Error{Kind: ErrUpstream, Message: "TTS audio read failed"}
+	}
+	if len(data) == 0 {
+		return Audio{}, &Error{Kind: ErrUpstream, Message: "TTS returned empty audio"}
+	}
+	if len(data) > MaxAudioBytes {
+		return Audio{}, &Error{Kind: ErrUpstream, Message: "TTS response too large"}
+	}
+
+	return Audio{
+		Data:        data,
+		ContentType: audioContentType(resp.Header.Get("Content-Type")),
+	}, nil
+}
+
+func isTimeout(err error, reqCtx context.Context) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func audioContentType(header string) string {
+	if header != "" {
+		if mediaType, _, err := mime.ParseMediaType(header); err == nil && strings.HasPrefix(mediaType, "audio/") {
+			return mediaType
+		}
+	}
+	return "audio/mpeg"
+}
+
+// classifyStatus maps ElevenLabs HTTP status codes and structured detail.status
+// values into safe Error kinds. ElevenLabs commonly reports quota_exceeded with
+// HTTP 401 or 403, so the response detail is checked before treating 401 as auth.
+func classifyStatus(statusCode int, body []byte) *Error {
+	detailStatus := parseDetailStatus(body)
+	switch detailStatus {
+	case "quota_exceeded":
+		return &Error{Kind: ErrQuota, StatusCode: statusCode, Message: "TTS quota exceeded"}
+	case "rate_limit_exceeded", "concurrent_limit_exceeded", "too_many_concurrent_requests", "system_busy":
+		return &Error{Kind: ErrRateLimited, StatusCode: statusCode, Message: "TTS rate limited"}
+	case "text_too_long":
+		return &Error{Kind: ErrBadRequest, StatusCode: statusCode, Message: "TTS text is too long"}
+	case "invalid_api_key", "missing_permissions":
+		return &Error{Kind: ErrAuth, StatusCode: statusCode, Message: "TTS authentication failed"}
+	}
+
+	switch statusCode {
+	case http.StatusPaymentRequired:
+		return &Error{Kind: ErrQuota, StatusCode: statusCode, Message: "TTS quota exceeded"}
+	case http.StatusTooManyRequests:
+		return &Error{Kind: ErrRateLimited, StatusCode: statusCode, Message: "TTS rate limited"}
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return &Error{Kind: ErrAuth, StatusCode: statusCode, Message: "TTS authentication failed"}
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+		return &Error{Kind: ErrTimeout, StatusCode: statusCode, Message: "TTS request timed out"}
+	default:
+		return &Error{
+			Kind:       ErrUpstream,
+			StatusCode: statusCode,
+			Message:    fmt.Sprintf("TTS upstream error (HTTP %d)", statusCode),
+		}
+	}
+}
+
+func parseDetailStatus(body []byte) string {
+	var envelope struct {
+		Detail json.RawMessage `json:"detail"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil || len(envelope.Detail) == 0 {
+		return ""
+	}
+	var detail struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(envelope.Detail, &detail); err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(detail.Status))
+}

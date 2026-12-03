@@ -15,6 +15,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/kyleparisi/ganclaw/internal/apns"
+	"github.com/kyleparisi/ganclaw/internal/tts"
 )
 
 type Config struct {
@@ -36,6 +37,7 @@ type Config struct {
 	Claude      Claude      `toml:"claude"`
 	Antigravity Antigravity `toml:"antigravity"`
 	Transcribe  Transcribe  `toml:"transcribe"`
+	TTS         TTS         `toml:"tts"`
 	Agents      []Agent     `toml:"agents"`
 	Telegram    []Telegram  `toml:"telegram"`
 	Contacts    []Contact   `toml:"contacts"`
@@ -191,6 +193,39 @@ type Transcribe struct {
 	Threads    int    `toml:"threads"`
 }
 
+// TTS configures optional server-side text-to-speech for native app clients.
+// Disabled unless Provider is set.
+type TTS struct {
+	// Provider names the TTS backend (currently "elevenlabs").
+	Provider string `toml:"provider"`
+	// APIKeyEnv names the environment variable holding the provider API key.
+	APIKeyEnv string `toml:"api_key_env"`
+	// VoiceID selects the voice on the provider.
+	VoiceID string `toml:"voice_id"`
+	// Model selects the synthesis model; default "eleven_flash_v2_5" (low
+	// latency and 0.5x credit usage on the ElevenLabs free tier).
+	Model string `toml:"model"`
+	// OutputFormat selects the provider audio format; default "mp3_44100_128".
+	OutputFormat string `toml:"output_format"`
+	// Timeout bounds a single synthesis request; default 15s.
+	Timeout Duration `toml:"timeout"`
+}
+
+// Enabled reports whether server-side TTS is configured.
+func (t TTS) Enabled() bool { return t.Provider != "" }
+
+// APIKey reads the TTS API key from its environment variable.
+func (t TTS) APIKey(getenv func(string) string) (string, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	v := strings.TrimSpace(getenv(t.APIKeyEnv))
+	if v == "" {
+		return "", fmt.Errorf("tts: environment variable %s is empty", t.APIKeyEnv)
+	}
+	return v, nil
+}
+
 type Agent struct {
 	Name      string `toml:"name"`
 	Workspace string `toml:"workspace"`
@@ -279,6 +314,17 @@ func (c *Config) applyDefaults() {
 	}
 	if c.APISocket == "" && c.StateDir != "" {
 		c.APISocket = filepath.Join(c.StateDir, "ganclaw.sock")
+	}
+	if c.TTS.Enabled() {
+		if c.TTS.Model == "" {
+			c.TTS.Model = tts.DefaultModel
+		}
+		if c.TTS.OutputFormat == "" {
+			c.TTS.OutputFormat = tts.DefaultOutputFormat
+		}
+		if c.TTS.Timeout.Duration == 0 {
+			c.TTS.Timeout.Duration = tts.DefaultTimeout
+		}
 	}
 	for i := range c.Agents {
 		if c.Agents[i].InstructionFiles == nil {
@@ -420,6 +466,9 @@ func (c *Config) Validate() error {
 	if err := c.App.validate(); err != nil {
 		errs = append(errs, err)
 	}
+	if err := c.TTS.validate(); err != nil {
+		errs = append(errs, err)
+	}
 	if n := c.OpenClawCompat.Notify; n != "" && !contacts[n] {
 		errs = append(errs, fmt.Errorf("openclaw_compat: notify contact %q is not defined", n))
 	}
@@ -453,6 +502,34 @@ func (a App) validate() error {
 		}
 	}
 	return nil
+}
+
+func (t TTS) validate() error {
+	if !t.Enabled() {
+		if t.APIKeyEnv != "" || t.VoiceID != "" || t.Model != "" || t.OutputFormat != "" || t.Timeout.Duration != 0 {
+			return errors.New("tts: provider is required when other [tts] keys are set")
+		}
+		return nil
+	}
+	var errs []error
+	if t.Provider != tts.ProviderElevenLabs {
+		errs = append(errs, fmt.Errorf("tts: unknown provider %q (supported: %s)", t.Provider, tts.ProviderElevenLabs))
+	}
+	if t.APIKeyEnv == "" {
+		errs = append(errs, errors.New("tts: api_key_env is required"))
+	}
+	if t.VoiceID == "" {
+		errs = append(errs, errors.New("tts: voice_id is required"))
+	} else if !tts.ValidToken(t.VoiceID) {
+		errs = append(errs, errors.New("tts: voice_id must contain only letters, digits, - or _"))
+	}
+	if t.OutputFormat != "" && !tts.ValidToken(t.OutputFormat) {
+		errs = append(errs, errors.New("tts: output_format must contain only letters, digits, - or _"))
+	}
+	if t.Timeout.Duration < 0 {
+		errs = append(errs, errors.New("tts: timeout must not be negative"))
+	}
+	return errors.Join(errs...)
 }
 
 // Contact returns the named contact.

@@ -93,6 +93,32 @@ func TestCmdServe(t *testing.T) {
 
 		assert.ErrorContains(t, err, cert)
 	})
+
+	t.Run("Reports missing TTS API key before starting providers", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := filepath.Join(dir, "ganclaw.toml")
+		data := "state_dir = " + strconv.Quote(dir) + "\nproviders = [\"claude\"]\n" +
+			"[app]\nlisten = \"127.0.0.1:0\"\n" +
+			"[tts]\nprovider = \"elevenlabs\"\napi_key_env = \"GANCLAW_TEST_MISSING_TTS_KEY\"\nvoice_id = \"voice_1\"\n"
+		require.NoError(t, os.WriteFile(cfg, []byte(data), 0o600))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		err := subject(ctx, []string{"-config", cfg})
+
+		assert.ErrorContains(t, err, "GANCLAW_TEST_MISSING_TTS_KEY is empty")
+	})
+}
+
+func TestIsGanclawSecretVar(t *testing.T) {
+	subject := isGanclawSecretVar
+
+	t.Run("Filters GANCLAW_ variables and configured TTS API key env", func(t *testing.T) {
+		cfg := &config.Config{TTS: config.TTS{APIKeyEnv: "ELEVENLABS_API_KEY"}}
+		assert.True(t, subject(cfg, "GANCLAW_TELEGRAM_SUPPORT_TOKEN"))
+		assert.True(t, subject(cfg, "ELEVENLABS_API_KEY"))
+		assert.False(t, subject(cfg, "PATH"))
+	})
 }
 
 func TestServeApp(t *testing.T) {

@@ -36,6 +36,18 @@ permission_mode = "acceptEdits"
 # language = "en"
 # threads = 2   # keep <= CPUQuota/100 in the systemd unit, or whisper gets throttled
 
+# Optional: neural text-to-speech for native app clients (e.g. Drive Mode).
+# Disabled when omitted; apps fall back silently to on-device voices if disabled,
+# offline, or over free-tier quota. Put the API key in your environment file
+# (never in this file).
+# [tts]
+# provider = "elevenlabs"
+# api_key_env = "GANCLAW_ELEVENLABS_API_KEY"
+# voice_id = "JBFqnCBsd6RMkjVDRZzb"
+# model = "eleven_flash_v2_5"      # default: low latency, 0.5x credit usage on free tier
+# output_format = "mp3_44100_128"  # default
+# timeout = "15s"                  # default
+
 [[agents]]
 name = "assistant"
 workspace = "/srv/agents/assistant"

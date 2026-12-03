@@ -5,6 +5,7 @@ import Foundation
 @MainActor
 final class FakeSpeech {
     private(set) var spoken: [String] = []
+    private(set) var playedAudio: [Data] = []
     /// The voice id in effect for each entry of `spoken` ("" = default).
     private(set) var voicesUsed: [String] = []
     private(set) var preferences = SpeechPreferences()
@@ -31,6 +32,18 @@ final class FakeSpeech {
                 speakGeneration += 1
                 let gen = speakGeneration
                 // Finish "speaking" after a beat so tests can see the phase.
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    guard let self, self.speakGeneration == gen else { return }
+                    self.finishSpeaking()
+                }
+            },
+            playAudio: { [unowned self] data, done in
+                playedAudio.append(data)
+                isSpeaking = true
+                speakingDone = { done(true) }
+                speakGeneration += 1
+                let gen = speakGeneration
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 300_000_000)
                     guard let self, self.speakGeneration == gen else { return }

@@ -4,8 +4,24 @@ struct SpeechPreferences: Codable, Equatable {
     var voiceID = ""
     /// Multiplier of the system default rate, matching the original app.
     var speed: Double = 1.05
+    /// Use server-side neural TTS (e.g. ElevenLabs) when the connected server
+    /// supports it, falling back silently to the on-device voice on failure.
+    var useServerTTS = true
 
     static let speeds: ClosedRange<Double> = 0.5...1.5
+
+    init(voiceID: String = "", speed: Double = 1.05, useServerTTS: Bool = true) {
+        self.voiceID = voiceID
+        self.speed = speed
+        self.useServerTTS = useServerTTS
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        voiceID = try c.decodeIfPresent(String.self, forKey: .voiceID) ?? ""
+        speed = try c.decodeIfPresent(Double.self, forKey: .speed) ?? 1.05
+        useServerTTS = try c.decodeIfPresent(Bool.self, forKey: .useServerTTS) ?? true
+    }
 
     /// The synthesizer rate for `speed`, kept inside the slider's range and
     /// the synthesizer's own limits.

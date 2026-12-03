@@ -29,6 +29,7 @@ import (
 	"github.com/kyleparisi/ganclaw/internal/store"
 	"github.com/kyleparisi/ganclaw/internal/telegram"
 	"github.com/kyleparisi/ganclaw/internal/transcribe"
+	"github.com/kyleparisi/ganclaw/internal/tts"
 )
 
 // cmdServe starts every configured bot and the API, and serves until
@@ -58,6 +59,24 @@ func cmdServe(ctx context.Context, args []string) (result error) {
 			return err
 		}
 		tokens[t.Name] = tok
+	}
+	var ttsClient *tts.Client
+	if cfg.TTS.Enabled() {
+		key, err := cfg.TTS.APIKey(os.Getenv)
+		if err != nil {
+			return err
+		}
+		ttsClient, err = tts.New(tts.Config{
+			Provider:     cfg.TTS.Provider,
+			APIKey:       key,
+			VoiceID:      cfg.TTS.VoiceID,
+			Model:        cfg.TTS.Model,
+			OutputFormat: cfg.TTS.OutputFormat,
+			Timeout:      cfg.TTS.Timeout.Duration,
+		})
+		if err != nil {
+			return err
+		}
 	}
 
 	st, err := store.Open(filepath.Join(cfg.StateDir, "ganclaw.db"))
@@ -200,6 +219,10 @@ func cmdServe(ctx context.Context, args []string) (result error) {
 		if sender != nil {
 			app.Push = sender.Send
 		}
+		if ttsClient != nil {
+			app.TTS = ttsClient.Synthesize
+			log.Info("server TTS enabled", "provider", cfg.TTS.Provider, "model", cfg.TTS.Model)
+		}
 		if err := app.Start(ctx); err != nil {
 			return err
 		}
@@ -327,12 +350,13 @@ func buildChain(ctx context.Context, cfg *config.Config, log *slog.Logger) (*pro
 	// Providers (and every shell command their agents run) inherit this
 	// environment: never pass ganclaw's own secrets, and give each
 	// provider only its own credentials.
+	isSecretVar := func(k string) bool { return isGanclawSecretVar(cfg, k) }
 	codexEnv := func() []string {
 		return procexec.FilterEnv(os.Environ(), func(k string) bool {
-			return isGanclawVar(k) || k == "CLAUDE_CODE_OAUTH_TOKEN"
+			return isSecretVar(k) || k == "CLAUDE_CODE_OAUTH_TOKEN"
 		})
 	}
-	claudeEnv := func() []string { return procexec.FilterEnv(os.Environ(), isGanclawVar) }
+	claudeEnv := func() []string { return procexec.FilterEnv(os.Environ(), isSecretVar) }
 	closeAll := func() {
 		for _, p := range chain.Providers {
 			p.Close()
@@ -365,7 +389,7 @@ func buildChain(ctx context.Context, cfg *config.Config, log *slog.Logger) (*pro
 				Bin: cfg.Antigravity.Bin, Model: cfg.Antigravity.Model, Mode: cfg.Antigravity.Mode, Sandbox: cfg.Codex.Sandbox, MCPServers: mcp,
 				Environ: func() []string {
 					return procexec.FilterEnv(os.Environ(), func(k string) bool {
-						return isGanclawVar(k) || k == "CLAUDE_CODE_OAUTH_TOKEN" || k == "ANTHROPIC_API_KEY" || k == "ANTHROPIC_AUTH_TOKEN" || k == "OPENAI_API_KEY" || k == "CODEX_HOME"
+						return isSecretVar(k) || k == "CLAUDE_CODE_OAUTH_TOKEN" || k == "ANTHROPIC_API_KEY" || k == "ANTHROPIC_AUTH_TOKEN" || k == "OPENAI_API_KEY" || k == "CODEX_HOME"
 					})
 				},
 			}))
@@ -387,6 +411,16 @@ func buildChain(ctx context.Context, cfg *config.Config, log *slog.Logger) (*pro
 }
 
 func isGanclawVar(k string) bool { return strings.HasPrefix(k, "GANCLAW_") }
+
+func isGanclawSecretVar(cfg *config.Config, k string) bool {
+	if isGanclawVar(k) {
+		return true
+	}
+	if cfg != nil && cfg.TTS.APIKeyEnv != "" && k == cfg.TTS.APIKeyEnv {
+		return true
+	}
+	return false
+}
 
 // cmdHealth prints each provider's login/limit status and exits non-zero
 // if no provider is available.

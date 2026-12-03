@@ -139,6 +139,7 @@ struct AppState: Codable, Equatable {
     var attach = AttachState()
     var drive = DriveState()
     var speechPreferences = SpeechPreferences()
+    var serverTTSAvailable = false
     var predictiveText = true
 
     var toast: String?
@@ -221,6 +222,7 @@ struct AppState: Codable, Equatable {
 
     enum Action: Equatable {
         case speechPreferences(SpeechPreferences)
+        case serverCapabilitiesLoaded(ServerCapabilities)
         case predictiveText(Bool)
         case pairFields(server: String, code: String)
         case pairStarted
@@ -280,6 +282,7 @@ struct AppState: Codable, Equatable {
     mutating func apply(_ action: Action) {
         switch action {
         case .speechPreferences(let preferences): speechPreferences = preferences
+        case .serverCapabilitiesLoaded(let capabilities): serverTTSAvailable = capabilities.tts
         case .predictiveText(let enabled): predictiveText = enabled
         case let .pairFields(server, code):
             pairing.server = server

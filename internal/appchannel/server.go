@@ -19,6 +19,7 @@ import (
 	"github.com/kyleparisi/ganclaw/internal/openitems"
 	"github.com/kyleparisi/ganclaw/internal/router"
 	"github.com/kyleparisi/ganclaw/internal/store"
+	"github.com/kyleparisi/ganclaw/internal/tts"
 )
 
 // maxJSON caps JSON request bodies.
@@ -60,6 +61,7 @@ func (c *Channel) Handler(version string) http.Handler {
 	auth.HandleFunc("GET /app/v1/tasks/{task}/messages", c.handleTaskMessages)
 	auth.HandleFunc("GET /app/v1/jobs", c.handleJobs)
 	auth.HandleFunc("GET /app/v1/jobs/{job}/runs", c.handleJobRuns)
+	auth.HandleFunc("POST /app/v1/tts", c.handleTTS)
 	auth.HandleFunc("GET /app/v1/events", c.handleEvents)
 	mux.Handle("/app/v1/", c.requireDevice(auth))
 	return mux
@@ -169,8 +171,84 @@ func (c *Channel) handlePair(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, pairResponse{Token: token, Device: d})
 }
 
+// AppCapabilities advertises optional server features to paired devices so
+// clients avoid requests for unconfigured capabilities.
+type AppCapabilities struct {
+	TTS bool `json:"tts"`
+}
+
 func (c *Channel) handleMe(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"device": r.Context().Value(ctxKey{})})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"device":       r.Context().Value(ctxKey{}),
+		"capabilities": AppCapabilities{TTS: c.TTS != nil},
+	})
+}
+
+type ttsRequest struct {
+	Text string `json:"text"`
+}
+
+func (c *Channel) handleTTS(w http.ResponseWriter, r *http.Request) {
+	if c.TTS == nil {
+		writeErr(w, http.StatusNotImplemented, "tts_disabled", "server TTS is not configured")
+		return
+	}
+	var req ttsRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	req.Text = strings.TrimSpace(req.Text)
+	if req.Text == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "text is required")
+		return
+	}
+	audio, err := c.TTS(r.Context(), req.Text)
+	if err != nil {
+		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
+			return
+		}
+		var ttsErr *tts.Error
+		if errors.As(err, &ttsErr) {
+			switch ttsErr.Kind {
+			case tts.ErrBadRequest:
+				writeErr(w, http.StatusBadRequest, "bad_request", ttsErr.Message)
+			case tts.ErrQuota:
+				c.log.Warn("tts quota exceeded")
+				writeErr(w, http.StatusTooManyRequests, "tts_quota_exceeded", "TTS quota exceeded")
+			case tts.ErrRateLimited:
+				c.log.Warn("tts rate limited")
+				writeErr(w, http.StatusTooManyRequests, "tts_rate_limited", "TTS rate limited")
+			case tts.ErrTimeout:
+				c.log.Warn("tts request timed out")
+				writeErr(w, http.StatusGatewayTimeout, "tts_timeout", "TTS request timed out")
+			case tts.ErrAuth:
+				c.log.Error("tts authentication failed")
+				writeErr(w, http.StatusBadGateway, "tts_unavailable", "TTS provider authentication failed")
+			default:
+				c.log.Warn("tts upstream failed", "status", ttsErr.StatusCode)
+				writeErr(w, http.StatusBadGateway, "tts_unavailable", "TTS synthesis failed")
+			}
+			return
+		}
+		c.log.Warn("tts synthesis failed")
+		writeErr(w, http.StatusBadGateway, "tts_unavailable", "TTS synthesis failed")
+		return
+	}
+	if len(audio.Data) == 0 {
+		c.log.Warn("tts returned empty audio")
+		writeErr(w, http.StatusBadGateway, "tts_unavailable", "TTS synthesis failed")
+		return
+	}
+	ct := audio.ContentType
+	if ct == "" {
+		ct = "audio/mpeg"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Length", strconv.Itoa(len(audio.Data)))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(audio.Data)
 }
 
 // AgentSummary is one inbox row.

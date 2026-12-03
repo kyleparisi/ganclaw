@@ -196,6 +196,7 @@ sections:
 | `[[contacts]]` | names for people, so scripts say `--to alex` instead of chat IDs |
 | `[[mcp_servers]]` | MCP servers given to every agent, with an optional `description` added to agents' instructions |
 | `[transcribe]` | whisper.cpp voice transcription (off unless configured) |
+| `[tts]` | optional server-side neural TTS for native app clients (e.g. ElevenLabs; off unless configured) |
 | `[monitor]` | who to alert, stale-bot threshold, reminder interval, HTTP probes |
 | `[openclaw_compat]` | fallback to the real OpenClaw CLI, default agent and notify contact for system events |
 
@@ -308,6 +309,15 @@ a device token from pairing (stored hashed). Plain HTTP is accepted only on
 loopback, for use behind a TLS reverse proxy. Messages, files sent either
 way and paired devices live in the SQLite database and `<state_dir>/app-files`.
 See [apps/ios/README.md](apps/ios/README.md).
+
+Optional server-side neural TTS (`[tts]`) adds `POST /app/v1/tts` (returning
+`audio/mpeg` bytes) and advertises `capabilities.tts` on `GET /app/v1/me`.
+Configure `provider = "elevenlabs"`, `api_key_env` (read from the environment
+and stripped from agent subprocesses), and `voice_id`. `model` defaults to
+`eleven_flash_v2_5` for low latency and 0.5x credit usage on ElevenLabs' free
+tier. When `[tts]` is omitted, TTS is disabled and native clients use on-device
+speech with no extra requests; when enabled, clients automatically fall back
+silently to on-device speech if offline, timed out, or out of quota.
 
 ## Browser and other MCP servers
 

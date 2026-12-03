@@ -41,6 +41,10 @@ struct SpeechClient {
     var listen: (_ onHeard: @escaping @MainActor (_ text: String, _ final: Bool) -> Void) throws -> Void
     var stopListening: () -> Void
     var speak: (_ text: String, _ done: @escaping @MainActor () -> Void) -> Void
+    /// Plays pre-synthesized audio bytes (e.g. MP3 from server TTS). Invokes
+    /// `done(true)` on completion or cancellation, and `done(false)` if playback
+    /// fails synchronously or asynchronously so the caller can fall back to `speak`.
+    var playAudio: (_ data: Data, _ done: @escaping @MainActor (_ succeeded: Bool) -> Void) -> Void = { _, done in done(false) }
     var stopSpeaking: () -> Void
     var voices: () -> [SpeechVoice] = { [] }
     var loadPreferences: () -> SpeechPreferences = { SpeechPreferences() }

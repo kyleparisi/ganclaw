@@ -85,6 +85,21 @@ private struct MacVoiceSettings: View {
 
     var body: some View {
         Form {
+            if store.state.serverTTSAvailable {
+                Section {
+                    Toggle("Server neural voice", isOn: Binding(
+                        get: { preferences.useServerTTS },
+                        set: {
+                            var value = preferences
+                            value.useServerTTS = $0
+                            store.setSpeechPreferences(value)
+                        }
+                    ))
+                } footer: {
+                    Text("Uses the neural voice configured on your ganclaw server. Falls back automatically to the on-device voice if offline or over quota.")
+                        .foregroundStyle(.secondary)
+                }
+            }
             Section {
                 Picker("Voice", selection: Binding(get: { preferences.voiceID }, set: { store.chooseVoice($0) })) {
                     Text("System default").tag("")
@@ -122,7 +137,7 @@ private struct MacVoiceSettings: View {
                 }
                 HStack {
                     Spacer()
-                    Button { store.platform.speech.stopSpeaking() } label: { Label("Stop", systemImage: "stop.fill") }
+                    Button { store.stopSpeaking() } label: { Label("Stop", systemImage: "stop.fill") }
                     Button { store.previewVoice() } label: { Label("Play Sample", systemImage: "play.fill") }
                 }
             } footer: {
@@ -133,6 +148,6 @@ private struct MacVoiceSettings: View {
         .formStyle(.grouped)
         .scrollDisabled(true)
         .onAppear { voices = store.platform.speech.voices() }
-        .onDisappear { store.platform.speech.stopSpeaking() }
+        .onDisappear { store.stopSpeaking() }
     }
 }
