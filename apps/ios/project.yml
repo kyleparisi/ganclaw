@@ -97,6 +97,7 @@ targets:
       - path: Ganclaw/Platform/Live/MacPasteboard.swift
       - path: GanclawMac/MacComposerField.swift
       - path: GanclawMac/MacDropImporter.swift
+      - path: GanclawMac/MacPastedFiles.swift
       - path: GanclawMacTests
     settings:
       base:

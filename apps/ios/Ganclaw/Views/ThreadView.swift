@@ -18,7 +18,7 @@ struct ThreadView: View {
             header
             messages(t)
             if let rid = t.replyTo { replyBar(rid, t) }
-            if t.replyTo == nil, !recorder.recording {
+            if t.replyTo == nil, t.draftAttachments.isEmpty, !recorder.recording {
                 let suggestions = SlashCommand.suggestions(for: t.draft, commands: store.state.commands)
                 if !suggestions.isEmpty {
                     SlashCommandSuggestions(commands: suggestions) { command in
@@ -256,51 +256,54 @@ struct ThreadView: View {
             }
             .accessibilityLabel("Add attachment")
 
-            HStack(alignment: .bottom, spacing: 4) {
-                if recorder.recording {
-                    HStack(spacing: 8) {
-                        Circle().fill(Theme.red).frame(width: 8, height: 8)
-                        Text("Recording \(recorder.elapsedText)").font(.system(size: 15, design: .monospaced)).foregroundStyle(Theme.ink)
-                        Spacer()
-                        CButton("composer.cancelRecording", title: "Cancel") { recorder.cancel() }.font(.system(size: 14, weight: .medium))
-                    }
-                    .padding(.leading, 16).frame(minHeight: 42)
-                } else {
-                    ComposerTextView(
-                        text: Binding(get: { store.state.thread(agent).draft }, set: { store.send(.draft(agent, $0)) }),
-                        focused: $composerFocused,
-                        placeholder: "Message \(Theme.displayName(agent))",
-                        predictiveText: store.state.predictiveText,
-                        pasteboard: store.platform.pasteboard,
-                        onImage: { image in
-                            composerFocused = false
-                            store.send(.attachOpen(agent))
-                            store.addAttachment(name: image.name, mime: image.mime, data: image.data)
+            VStack(alignment: .leading, spacing: 0) {
+                if !t.draftAttachments.isEmpty {
+                    ComposerAttachmentsStrip(agent: agent, items: t.draftAttachments)
+                }
+                HStack(alignment: .bottom, spacing: 4) {
+                    if recorder.recording {
+                        HStack(spacing: 8) {
+                            Circle().fill(Theme.red).frame(width: 8, height: 8)
+                            Text("Recording \(recorder.elapsedText)").font(.system(size: 15, design: .monospaced)).foregroundStyle(Theme.ink)
+                            Spacer()
+                            CButton("composer.cancelRecording", title: "Cancel") { recorder.cancel() }.font(.system(size: 14, weight: .medium))
                         }
-                    )
-                        .overlay(alignment: .topLeading) {
-                            if t.draft.isEmpty {
-                                Text("Message \(Theme.displayName(agent))")
-                                    .font(.system(size: 15))
-                                    .foregroundStyle(.tertiary)
-                                    .lineLimit(1)
-                                    .allowsHitTesting(false)
-                                    .accessibilityHidden(true)
+                        .padding(.leading, 16).frame(minHeight: 42)
+                    } else {
+                        ComposerTextView(
+                            text: Binding(get: { store.state.thread(agent).draft }, set: { store.send(.draft(agent, $0)) }),
+                            focused: $composerFocused,
+                            placeholder: "Message \(Theme.displayName(agent))",
+                            predictiveText: store.state.predictiveText,
+                            pasteboard: store.platform.pasteboard,
+                            onImage: { image in
+                                store.addDraftAttachment(agent: agent, name: image.name, mime: image.mime, data: image.data)
                             }
-                        }
-                        .padding(.leading, 16).padding(.vertical, 11)
-                        .accessibilityLabel("Message")
-                        // /tap focuses the field, as a finger would.
-                        .control("composer.text", action: { composerFocused = true })
+                        )
+                            .overlay(alignment: .topLeading) {
+                                if t.draft.isEmpty {
+                                    Text("Message \(Theme.displayName(agent))")
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
+                                        .allowsHitTesting(false)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .padding(.leading, 16).padding(.vertical, 11)
+                            .accessibilityLabel("Message")
+                            // /tap focuses the field, as a finger would.
+                            .control("composer.text", action: { composerFocused = true })
+                    }
+                    CButton("composer.mic") { toggleRecording() } label: {
+                        Image(systemName: recorder.recording ? "stop.fill" : "mic")
+                            .font(.system(size: 18))
+                            .frame(width: 36, height: 42)
+                            .foregroundStyle(recorder.recording ? Theme.red : Theme.text2)
+                    }
+                    .accessibilityLabel(recorder.recording ? "Stop and send voice note" : "Record voice note")
+                    .padding(.trailing, 4)
                 }
-                CButton("composer.mic") { toggleRecording() } label: {
-                    Image(systemName: recorder.recording ? "stop.fill" : "mic")
-                        .font(.system(size: 18))
-                        .frame(width: 36, height: 42)
-                        .foregroundStyle(recorder.recording ? Theme.red : Theme.text2)
-                }
-                .accessibilityLabel(recorder.recording ? "Stop and send voice note" : "Record voice note")
-                .padding(.trailing, 4)
             }
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(Theme.line))
@@ -308,20 +311,16 @@ struct ThreadView: View {
             CButton("composer.send") { Task { await store.sendDraft(agent) } } label: {
                 Image(systemName: "arrow.up").font(.system(size: 18, weight: .bold))
                     .frame(width: 44, height: 44)
-                    .background(canSend(t) ? Theme.blue : Theme.blue.opacity(0.4), in: Circle())
+                    .background(t.canSend ? Theme.blue : Theme.blue.opacity(0.4), in: Circle())
                     .foregroundStyle(.white)
             }
-            .disabled(!canSend(t))
+            .disabled(!t.canSend)
             .keyboardShortcut(.return, modifiers: .command)
             .accessibilityLabel("Send")
         }
         .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 8)
         .background(Theme.ground)
         .overlay(alignment: .top) { Theme.line.frame(height: 1) }
-    }
-
-    private func canSend(_ t: ThreadState) -> Bool {
-        !t.sending && !t.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func toggleRecording() {

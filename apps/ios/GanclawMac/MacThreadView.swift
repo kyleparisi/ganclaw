@@ -28,7 +28,7 @@ struct MacThreadView: View {
         MacDropTarget(content: VStack(spacing: 0) {
             messages(t)
             if let rid = t.replyTo { replyBar(rid) }
-            if t.replyTo == nil, !recorder.recording {
+            if t.replyTo == nil, t.draftAttachments.isEmpty, !recorder.recording {
                 let suggestions = SlashCommand.suggestions(for: t.draft, commands: store.state.commands)
                 if !suggestions.isEmpty {
                     SlashCommandSuggestions(commands: suggestions) { command in
@@ -277,72 +277,76 @@ struct MacThreadView: View {
             .help("Attach files (⇧⌘A)")
             .padding(.bottom, 3)
 
-            HStack(alignment: .bottom, spacing: 4) {
-                if recorder.recording {
-                    HStack(spacing: 8) {
-                        Circle().fill(Theme.red).frame(width: 8, height: 8)
-                        Text("Recording \(recorder.elapsedText)").font(.system(size: 13, design: .monospaced))
-                        Spacer()
-                        Button("Cancel") { recorder.cancel() }.buttonStyle(.borderless)
-                    }
-                    .frame(minHeight: 20)
-                } else {
-                    MacComposerField(
-                        text: Binding(get: { store.state.thread(agent).draft }, set: { store.send(.draft(agent, $0)) }),
-                        focused: $composerFocused,
-                        focusRequest: focusRequest,
-                        placeholder: "Message \(Theme.displayName(agent))",
-                        predictiveText: store.state.predictiveText,
-                        pasteboard: store.platform.pasteboard,
-                        onSubmit: { Task { await store.sendDraft(agent) } },
-                        onComplete: {
-                            guard store.state.thread(agent).replyTo == nil,
-                                  let command = SlashCommand.suggestions(for: store.state.thread(agent).draft, commands: store.state.commands).first else { return false }
-                            store.send(.draft(agent, "/" + command.name))
-                            return true
-                        },
-                        onImage: { image in
-                            store.send(.attachOpen(agent))
-                            store.addAttachment(name: image.name, mime: image.mime, data: image.data)
-                        },
-                        onFiles: { files in
-                            store.send(.attachOpen(agent))
-                            MacAttachSheet.add(files, to: store)
-                        },
-                        onPasteError: { store.send(.banner("Couldn't read the pasted image or files.")) }
-                    )
-                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 20, alignment: .center)
-                    .layoutPriority(1)
-                    .overlay(alignment: .leading) {
-                        if t.draft.isEmpty {
-                            Text("Message \(Theme.displayName(agent))")
-                                .font(.system(size: 14))
-                                .foregroundStyle(.tertiary)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 0) {
+                if !t.draftAttachments.isEmpty {
+                    ComposerAttachmentsStrip(agent: agent, items: t.draftAttachments)
+                }
+                HStack(alignment: .bottom, spacing: 4) {
+                    if recorder.recording {
+                        HStack(spacing: 8) {
+                            Circle().fill(Theme.red).frame(width: 8, height: 8)
+                            Text("Recording \(recorder.elapsedText)").font(.system(size: 13, design: .monospaced))
+                            Spacer()
+                            Button("Cancel") { recorder.cancel() }.buttonStyle(.borderless)
+                        }
+                        .frame(minHeight: 20)
+                    } else {
+                        MacComposerField(
+                            text: Binding(get: { store.state.thread(agent).draft }, set: { store.send(.draft(agent, $0)) }),
+                            focused: $composerFocused,
+                            focusRequest: focusRequest,
+                            placeholder: "Message \(Theme.displayName(agent))",
+                            predictiveText: store.state.predictiveText,
+                            pasteboard: store.platform.pasteboard,
+                            onSubmit: { Task { await store.sendDraft(agent) } },
+                            onComplete: {
+                                let thread = store.state.thread(agent)
+                                guard thread.replyTo == nil, thread.draftAttachments.isEmpty,
+                                      let command = SlashCommand.suggestions(for: thread.draft, commands: store.state.commands).first else { return false }
+                                store.send(.draft(agent, "/" + command.name))
+                                return true
+                            },
+                            onImage: { image in
+                                store.addDraftAttachment(agent: agent, name: image.name, mime: image.mime, data: image.data)
+                            },
+                            onFiles: { files in
+                                pasteFiles(files)
+                            },
+                            onPasteError: { store.send(.banner("Couldn't read the pasted image or files.")) }
+                        )
+                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 20, alignment: .center)
+                        .layoutPriority(1)
+                        .overlay(alignment: .leading) {
+                            if t.draft.isEmpty {
+                                Text("Message \(Theme.displayName(agent))")
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(.tertiary)
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
+                            }
                         }
                     }
+                    Button { toggleRecording() } label: {
+                        Image(systemName: recorder.recording ? "stop.fill" : "mic")
+                            .foregroundStyle(recorder.recording ? Theme.red : Theme.text2)
+                            .frame(width: 22, height: 20)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(recorder.recording ? "Stop and send voice note" : "Record a voice note")
                 }
-                Button { toggleRecording() } label: {
-                    Image(systemName: recorder.recording ? "stop.fill" : "mic")
-                        .foregroundStyle(recorder.recording ? Theme.red : Theme.text2)
-                        .frame(width: 22, height: 20)
-                }
-                .buttonStyle(.borderless)
-                .help(recorder.recording ? "Stop and send voice note" : "Record a voice note")
+                .padding(.horizontal, 12).padding(.vertical, 8)
             }
-            .padding(.horizontal, 12).padding(.vertical, 8)
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(composerFocused ? Theme.blue.opacity(0.6) : Theme.line))
 
             Button { Task { await store.sendDraft(agent) } } label: {
                 Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold))
                     .frame(width: 30, height: 30)
-                    .background(canSend(t) ? Theme.blue : Theme.blue.opacity(0.35), in: Circle())
+                    .background(t.canSend ? Theme.blue : Theme.blue.opacity(0.35), in: Circle())
                     .foregroundStyle(.white)
             }
             .buttonStyle(.plain)
-            .disabled(!canSend(t))
+            .disabled(!t.canSend)
             .help("Send (Return)")
             .padding(.bottom, 3)
         }
@@ -353,8 +357,22 @@ struct MacThreadView: View {
         .overlay(alignment: .top) { Theme.line.frame(height: 1) }
     }
 
-    private func canSend(_ t: ThreadState) -> Bool {
-        !t.sending && !t.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private func pasteFiles(_ files: [URL]) {
+        if MacPastedFiles.areAllImageFiles(files) {
+            let result = MacPastedFiles.load(files)
+            for file in result.files {
+                store.addDraftAttachment(agent: agent, name: file.name, mime: file.mime, data: file.data)
+            }
+            if let first = result.unreadable.first {
+                let msg = result.unreadable.count == 1
+                    ? "Couldn't read \(first)."
+                    : "Couldn't read \(result.unreadable.count) pasted files."
+                store.send(.banner(msg))
+            }
+        } else {
+            store.send(.attachOpen(agent))
+            MacAttachSheet.add(files, to: store)
+        }
     }
 
     private func toggleRecording() {

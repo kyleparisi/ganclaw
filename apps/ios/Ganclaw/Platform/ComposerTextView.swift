@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// A plain-text editor that routes pasted images into the attachment flow.
+/// A plain-text editor that stages pasted images inline above the composer.
 ///
 /// Focus is a plain `Bool` binding, not `FocusState`: no SwiftUI focusable
 /// view owns it, so the text view is the single source of first-responder

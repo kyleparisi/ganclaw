@@ -124,4 +124,31 @@ final class ComposerPasteTests: XCTestCase {
         XCTAssertTrue(view.isAutomaticTextCompletionEnabled)
     }
 
+    func testPastedImageFilesAreClassifiedForInlineStaging() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let png = dir.appendingPathComponent("shot.png")
+        let jpg = dir.appendingPathComponent("photo.jpg")
+        let pdf = dir.appendingPathComponent("doc.pdf")
+        let folder = dir.appendingPathComponent("folder.png")
+        let missing = dir.appendingPathComponent("missing.png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: png)
+        try Data([0xFF, 0xD8, 0xFF]).write(to: jpg)
+        try Data("%PDF".utf8).write(to: pdf)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        XCTAssertTrue(MacPastedFiles.areAllImageFiles([png]))
+        XCTAssertTrue(MacPastedFiles.areAllImageFiles([png, jpg]))
+        XCTAssertFalse(MacPastedFiles.areAllImageFiles([]))
+        XCTAssertFalse(MacPastedFiles.areAllImageFiles([pdf]))
+        XCTAssertFalse(MacPastedFiles.areAllImageFiles([png, pdf]))
+        XCTAssertFalse(MacPastedFiles.areAllImageFiles([folder]))
+
+        let loaded = MacPastedFiles.load([png, missing])
+        XCTAssertEqual(loaded.files, [MacPastedFiles.LoadedFile(name: "shot.png", mime: "image/png", data: Data([0x89, 0x50, 0x4E, 0x47]))])
+        XCTAssertEqual(loaded.unreadable, ["missing.png"])
+    }
+
 }

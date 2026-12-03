@@ -27,7 +27,7 @@ A separate macOS target in the same `project.yml`. It compiles `Ganclaw/Model`, 
 `MessageContent`, `FileView`, `JobViews`, `InboxView`'s rows, `DriveView`,
 `VoiceSettingsView`, `Overlays`), plus `GanclawMac/`: a `NavigationSplitView`
 window (agents sidebar + thread), an NSTextView composer (Return sends,
-⇧Return adds a line, pasted images attach), a drag-and-drop attach sheet,
+⇧Return adds a line, pasted images appear inline above the input box), a drag-and-drop attach sheet,
 a Settings window and an Agent menu (⌘1–9, ⇧⌘D drive, ⌘. stop).
 
 ```bash
@@ -93,7 +93,7 @@ Routes (`Ganclaw/Control/ControlRoutes.swift`):
   `screen`, `inbox_rows`, and `speech` with fake speech), `GET /actions`.
 - Intents (the same AppStore methods views call, for what a simulator
   can't tap): `/pair`, `/unpair`, `/refresh`, `/navigate`, `/filter`,
-  `/type`, `/send`, `/choose`, `/stop`, `/reset`, `/attach/open|add|note|send|close`,
+  `/type`, `/composer/paste`, `/send`, `/choose`, `/stop`, `/reset`, `/attach/open|add|note|send|close`,
   `/drive/start|say|mute|short|repeat|exit`.
 
 Prefer `/tap` in tests: it runs the same closure as the real button, and
