@@ -460,8 +460,10 @@ func TestDriveDelegationPolicy(t *testing.T) {
 		assert.Equal(t, "Investigate the alert", msgs[0].Text)
 		reqs := h.run.requests()
 		require.Len(t, reqs, 1)
+		assert.Contains(t, reqs[0].Prompt, "quick read-only lookups")
 		assert.Contains(t, reqs[0].Prompt, "delegate it to a background agent")
 		assert.Contains(t, reqs[0].Prompt, `to "app:infra"`)
+		assert.Contains(t, reqs[0].Prompt, "fast=true")
 		assert.NotContains(t, reqs[0].Prompt, VoicePrefix)
 	})
 	t.Run("Ordinary typed messages do not receive the drive policy", func(t *testing.T) {

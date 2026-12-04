@@ -328,8 +328,9 @@ silently to on-device speech if offline, timed out, or out of quota.
 ### Drive Mode model and provider overrides
 
 You can configure a faster, lower-cost provider or model for conversational
-Drive Mode turns while keeping higher-tier models for background work
-(`hand_off`, `ask_agent`, scheduled jobs, follow-ups) and regular chat:
+Drive Mode turns (and `fast: true` delegated runs) while keeping higher-tier
+models for regular background work (`hand_off`, `ask_agent`, scheduled jobs,
+follow-ups) and regular chat:
 
 ```toml
 [app.drive]
@@ -341,16 +342,21 @@ antigravity_model = ""
 
 Any `[[agents]]` entry can override the `[app.drive]` defaults with
 `drive_provider`, `drive_claude_model`, `drive_codex_model`, and
-`drive_antigravity_model`. Overrides apply only to conversational Drive Mode
-turns (`drive_mode` or `voice` requests on `/app/v1/threads/{agent}/messages`),
-not to background workers spawned by Drive Mode via `hand_off`. If `provider`
+`drive_antigravity_model`. Overrides apply to conversational Drive Mode turns
+(`drive_mode` or `voice` requests on `/app/v1/threads/{agent}/messages`) and to
+delegated runs that explicitly pass `fast: true` (`hand_off`, `ask_agent`, or
+`POST /v1/run`); regular background workers without `fast: true` keep the
+agent's normal provider and model settings. If `provider`
 or `drive_provider` is configured, it must be listed in `providers`; ganclaw
 tries it first and falls back to the remaining configured providers if it is
 unavailable or cooling down. Because each provider keeps its own session
 history, pointing `provider` or `drive_provider` at a different provider than
 regular chat means Drive Mode and typed chat will maintain separate
-conversation memory; if you want shared history across both modes, override
-only the model on your primary provider instead. When overriding a model on the
+conversation memory; the same applies to delegated runs (`hand_off`/`ask_agent`)
+that reuse a named `session` (or share a chat) if you switch `fast` on and off
+between turns, so keep `fast` consistent within a named session or start a fresh
+session. If you want shared history across both modes, override only the model
+on your primary provider instead. When overriding a model on the
 same provider used for regular chat, also set the normal
 `[codex]`/`[claude]`/`[antigravity]` `model` (or per-agent `*_model`) so
 regular turns switch back explicitly after a Drive Mode turn (especially after

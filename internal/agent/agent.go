@@ -12,8 +12,9 @@ import (
 	"github.com/kyleparisi/ganclaw/internal/provider"
 )
 
-// DriveSettings are optional provider and model overrides used only for
-// conversational drive-mode turns in the native app.
+// DriveSettings are optional faster/lower-cost provider and model overrides
+// used for conversational drive-mode turns in the native app and for
+// delegated runs that request fast mode (e.g. hand_off/ask_agent with fast=true).
 type DriveSettings struct {
 	Provider string
 	Settings provider.Settings

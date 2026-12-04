@@ -255,6 +255,23 @@ func TestServerRun(t *testing.T) {
 		assert.Equal(t, "telegram:assistant:111", resp.Target)
 	})
 
+	t.Run("Fast flag is forwarded over the API", func(t *testing.T) {
+		var seen []bool
+		client := serve(t, &Server{
+			Resolve: testResolver.Resolve,
+			Run: func(ctx context.Context, req RunRequest, tg *Target) (router.TurnResult, error) {
+				seen = append(seen, req.Fast)
+				return router.TurnResult{Provider: "codex", Text: "ok"}, nil
+			},
+		})
+
+		_, err := client.Run(ctx, RunRequest{Agent: "support", Prompt: "quick check", Fast: true})
+		require.NoError(t, err)
+		_, err = client.Run(ctx, RunRequest{Agent: "support", Prompt: "deep dive"})
+		require.NoError(t, err)
+		assert.Equal(t, []bool{true, false}, seen)
+	})
+
 	t.Run("Undelivered run passes the session and no target", func(t *testing.T) {
 		client := serve(t, &Server{
 			Run: func(ctx context.Context, req RunRequest, tg *Target) (router.TurnResult, error) {
