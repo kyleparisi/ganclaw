@@ -108,6 +108,20 @@ Install and sign in to the [Antigravity CLI](https://antigravity.google/docs/ins
 
 Ganclaw passes configured MCP servers and agent instructions directly to each ACP session. Antigravity may also start MCP servers and load customizations from its own workspace and account configuration, even when they are not listed in Ganclaw. Use trusted workspaces and account configuration. Antigravity follows the Codex sandbox setting (workspace-write by default); read-only also selects plan mode. In `plan` or `read-only` mode (including `cross_review`), Ganclaw denies approval-gated tool calls such as `run_command` and omits configured MCP servers during `NoMCP` turns, so Antigravity code reviews rely on file reads and any diff included in the prompt. Attachments are available as files in the workspace rather than sent as native image content. Requests for other actions that require approval are denied in headless operation. Provider health is reported as unknown because Antigravity does not expose a live quota check through this adapter.
 
+## Amazon Ergo provider
+
+Ergo is opt-in and uses the Codex app-server as its agent runtime with Amazon Bedrock. Add `"ergo"` to `providers` where you want it in the fallback order; the default providers do not change. Set `AWS_BEARER_TOKEN_BEDROCK` in the ganclaw service environment to a Bedrock API key authorized for Ergo. Invocations incur AWS charges. See [AWS's Ergo setup and IAM requirements](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0-coding-tools.html).
+
+```toml
+providers = ["codex", "claude", "ergo"]
+
+[ergo]
+region = "us-west-2"
+model = "us.amazon.ergo-1.0" # or "global.amazon.ergo-1.0"
+```
+
+The shown region and US-only cross-region profile are defaults. A global profile may route requests outside the US. Ergo uses `[codex]`'s binary and sandbox but has its own sessions under `<state_dir>/ergo-codex`. Its built-in web search is disabled because Bedrock does not support that server-side tool; configured MCP servers remain available. Ergo is text-only, so image requests skip it and use the next provider; an explicitly pinned Ergo image request fails instead. The Bedrock key is passed in the service and app-server environments. Codex excludes it from ordinary shell command environments, but other local processes running as the same user may still access it; use trusted processes and MCP servers. Existing providers retain their normal environment. Provider health is unknown. To prefer Ergo for drive conversations, set `provider = "ergo"` under `[app.drive]`; the chain falls back on errors classified as provider unavailability.
+
 ## Creating an agent
 
 An agent is a workspace directory plus two config entries. ganclaw has no

@@ -75,6 +75,19 @@ turn_timeout = "90s"
 		assert.Equal(t, 90*time.Second, cfg.TurnTimeout.Duration)
 	})
 
+	t.Run("Ergo is opt-in and uses US inference by default", func(t *testing.T) {
+		cfg, err := subject(writeConfig(t, "providers = [\"ergo\", \"codex\"]\n"+validConfig))
+		require.NoError(t, err)
+		assert.Equal(t, "us-west-2", cfg.Ergo.Region)
+		assert.Equal(t, "us.amazon.ergo-1.0", cfg.Ergo.Model)
+	})
+
+	t.Run("Rejects invalid Ergo endpoints and model identifiers", func(t *testing.T) {
+		_, err := subject(writeConfig(t, "providers = [\"ergo\"]\n"+validConfig+"\n[ergo]\nregion = \"bad.example.com\"\nmodel = \"amazon.ergo-1.0\"\n"))
+		assert.ErrorContains(t, err, "ergo: region must be an AWS region")
+		assert.ErrorContains(t, err, "ergo: model must be")
+	})
+
 	t.Run("Unknown keys are rejected", func(t *testing.T) {
 		_, err := subject(writeConfig(t, validConfig+"\n[codex_typo]\nhome = \"x\"\n"))
 

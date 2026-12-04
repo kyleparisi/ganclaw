@@ -128,3 +128,7 @@ type Warmer interface {
 // sense: usage or rate limits, overload, expired login, connection failures,
 // or a crashed backend process.
 var ErrUnavailable = errors.New("provider unavailable")
+
+// ErrUnsupported marks a request a provider cannot handle, without implying
+// that the provider is unavailable for other requests.
+var ErrUnsupported = errors.New("request unsupported by provider")
