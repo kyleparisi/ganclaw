@@ -12,11 +12,17 @@ struct MessageRow: View {
     /// Tracks the finger without animation; only the snap back on release animates.
     @GestureState(resetTransaction: Transaction(animation: .easeOut(duration: 0.18)))
     private var swipeTranslation: CGSize = .zero
+    @State private var tableFrames: [CGRect] = []
+    @State private var readerSession: ReaderSession?
 
     /// System notices are status lines, not something to answer.
     private var canReply: Bool { message.status != .streaming && message.role != .system }
     private var swipeOffset: CGFloat { canReply ? ReplySwipe.offset(swipeTranslation) : 0 }
     private var swipeArmed: Bool { canReply && ReplySwipe.selectsReply(swipeTranslation) }
+
+    private func ignoresSwipe(at point: CGPoint) -> Bool {
+        tableFrames.contains { $0.contains(point) }
+    }
 
     var body: some View {
         ZStack(alignment: .trailing) {
@@ -31,11 +37,18 @@ struct MessageRow: View {
             content.offset(x: swipeOffset)
         }
         .contentShape(Rectangle())
+        .coordinateSpace(name: "messageRow")
+        .onPreferenceChange(TableFramesKey.self) { tableFrames = $0 }
         #if os(iOS)
         .simultaneousGesture(
-            DragGesture(minimumDistance: 20)
-                .updating($swipeTranslation) { value, state, _ in state = value.translation }
-                .onEnded { selectReply($0.translation) }
+            DragGesture(minimumDistance: 20, coordinateSpace: .named("messageRow"))
+                .updating($swipeTranslation) { value, state, _ in
+                    state = ignoresSwipe(at: value.startLocation) ? .zero : value.translation
+                }
+                .onEnded { value in
+                    guard !ignoresSwipe(at: value.startLocation) else { return }
+                    selectReply(value.translation)
+                }
         )
         // Tick when a release would select the reply.
         .sensoryFeedback(.impact(weight: .light), trigger: swipeArmed) { _, armed in armed }
@@ -46,13 +59,42 @@ struct MessageRow: View {
             if canReply {
                 Button("Reply", systemImage: "arrowshape.turn.up.left", action: onReply)
             }
-            // The row's long-press menu can preempt text selection, so copying stays here too.
             if !message.text.isEmpty, message.status != .streaming {
+                Button("Read Full Screen", systemImage: "arrow.up.left.and.arrow.down.right") {
+                    readerSession = ReaderSession(tableIndex: nil, mode: .message)
+                }
+                // The row's long-press menu can preempt text selection, so copying stays here too.
                 Button("Copy", systemImage: "doc.on.doc") {
                     store.copy(message.text, block: "message.\(message.id)", label: "Message")
                 }
             }
         }
+        #if os(iOS)
+        .fullScreenCover(item: $readerSession) { session in
+            TableDetailSheet(
+                fallbackTable: nil,
+                initialTableIndex: session.tableIndex,
+                fullMessageText: message.text,
+                messageID: message.id,
+                initialMode: session.mode
+            )
+            .id(session.id)
+            .environment(store)
+        }
+        #else
+        .sheet(item: $readerSession) { session in
+            TableDetailSheet(
+                fallbackTable: nil,
+                initialTableIndex: session.tableIndex,
+                fullMessageText: message.text,
+                messageID: message.id,
+                initialMode: session.mode
+            )
+            .id(session.id)
+            .environment(store)
+            .frame(minWidth: 720, idealWidth: 960, minHeight: 500, idealHeight: 680)
+        }
+        #endif
     }
 
     private func selectReply(_ translation: CGSize) {

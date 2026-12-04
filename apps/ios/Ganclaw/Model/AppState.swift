@@ -184,6 +184,19 @@ struct AppState: Codable, Equatable {
 
     func agent(_ name: String) -> AgentSummary? { agents.first { $0.name == name } }
 
+    /// Current text for a message across all loaded threads, preferring active streamed text.
+    func liveMessageText(id: Int64) -> String? {
+        for thread in threads.values {
+            if let message = thread.message(id) {
+                return message.status == .streaming ? (thread.streaming[id] ?? message.text) : message.text
+            }
+            if let streamed = thread.streaming[id] {
+                return streamed
+            }
+        }
+        return nil
+    }
+
     /// Inbox rows in display order: needs-you first, then working agents,
     /// then by latest activity, with agents that have never talked last.
     var sortedAgents: [AgentSummary] {

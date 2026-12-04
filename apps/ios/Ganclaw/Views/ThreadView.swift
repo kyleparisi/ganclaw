@@ -142,7 +142,8 @@ struct ThreadView: View {
                                 .id("unread")
                                 .control("thread.unreadDivider")
                             }
-                            MessageRow(message: m, streamed: t.streaming[m.id], replyTo: m.replyTo.flatMap { store.state.quoted($0, in: agent) }) {
+                            let adaptiveWidth = min(max(310, viewport.size.width - 48), 560)
+                            MessageRow(message: m, streamed: t.streaming[m.id], replyTo: m.replyTo.flatMap { store.state.quoted($0, in: agent) }, bubbleWidth: adaptiveWidth) {
                                 store.send(.replyTo(agent, m.id))
                                 composerFocused = true
                             }

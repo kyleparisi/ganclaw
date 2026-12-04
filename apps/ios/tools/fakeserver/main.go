@@ -133,6 +133,22 @@ func (f *fake) run(ctx context.Context, sessions provider.Sessions, req provider
 	switch {
 	case strings.HasPrefix(req.Prompt, appchannel.VoicePrefix):
 		text = "Yes, it's live. The alarm is set. Nothing needs you right now.\n---\nDeployed at 7:58 AM. Alarm: queue message size > 200 KB."
+	case strings.Contains(lower, "stream table"):
+		first := "Live metrics:\n\n| Service | Region | Latency |\n| --- | --- | ---: |\n| Gateway | us-east | 18ms |"
+		rest := "\n| Workers | us-west | 64ms |\n| Search | eu-west | 112ms |"
+		if req.OnDelta != nil {
+			req.OnDelta(first)
+		}
+		select {
+		case <-hold:
+		case <-ctx.Done():
+			return "", provider.Result{}, ctx.Err()
+		}
+		if req.OnDelta != nil {
+			req.OnDelta(rest)
+		}
+		sessions["fake"] = "fake-session"
+		return "fake", provider.Result{Session: "fake-session", Text: first + rest}, nil
 	case strings.Contains(lower, "hold"):
 		if req.OnProgress != nil {
 			req.OnProgress("Tool activity observed")

@@ -559,3 +559,90 @@ def test_background_runs_appear_in_running_tab(paired, fake):
     fake.post("/admin/release", {})
     wait_for(lambda: not app.state().get("background_runs"), what="background run cleared")
     app.tap("filter.all")
+
+
+def test_markdown_tables_and_fullscreen_reader(paired, fake):
+    app = paired
+    app.post("/navigate", {"route": "thread", "agent": "builder"})
+    app.wait_screen("thread:builder")
+    wait_for(lambda: app.thread("builder").get("loaded"), what="builder history")
+    before = app.messages("builder")[-1]["id"] if app.messages("builder") else 0
+
+    table_md = "\n".join([
+        "Here is the service comparison across regions:",
+        "",
+        "| Service | Region | Latency | Cost / 1M | Notes |",
+        "| :--- | :---: | ---: | ---: | --- |",
+        "| **Gateway** | us-east | 18ms | $0.40 | Primary `relay` edge |",
+        "| **Workers** | us-west | 64ms | $1.20 | Auto-scales on queue depth |",
+        "| **Search** | eu-west | 112ms | $0.85 | Read replica<br>warm cache |",
+        "| **Analytics** | ap-south | 145ms | $0.55 | Nightly rollup batch |",
+        "",
+        "Let me know which tier you want to scale first.",
+    ])
+    fake.post("/admin/post", {"agent": "builder", "text": table_md})
+    msg = wait_for(
+        lambda: next((m for m in app.messages("builder") if m["id"] > before and m["role"] == "agent"), None),
+        what="table message delivered",
+    )
+    if app.element("thread.latest"):
+        app.tap("thread.latest")
+
+    block = f"{msg['id']}.1"  # segments: intro prose, table, trailing prose
+    wait_for(lambda: app.element(f"table.{block}"), what="inline table card")
+    wait_for(lambda: app.element(f"table.expand.{block}"), what="expand table button")
+    wait_for(lambda: app.element(f"copy.{block}"), what="copy table button")
+    app.screenshot("15-table-inline")
+
+    # Inline copy preserves the raw Markdown table.
+    app.tap(f"copy.{block}")
+    wait_for(lambda: app.state().get("copied_block") == block, what="inline table copied")
+    assert app.get("/clipboard").json()["text"].startswith("| Service | Region | Latency | Cost / 1M | Notes |")
+
+    # Expand opens the full-screen 2D table viewer with CSV export and Full Message toggle.
+    app.tap(f"table.expand.{block}")
+    title = wait_for(lambda: app.element("reader.title"), what="full-screen table title")
+    assert title["label"] == "Table · 5 × 4"
+    app.screenshot("16-table-fullscreen")
+
+    app.tap("reader.copy.csv")
+    wait_for(lambda: app.get("/clipboard").json()["text"].startswith("Service,Region,Latency,Cost / 1M,Notes"), what="CSV copied")
+
+    app.tap("reader.mode.message")
+    wait_for(lambda: (el := app.element("reader.title")) and el["label"] == "Full Message", what="switched to full message mode")
+    app.screenshot("17-table-full-message")
+
+    app.tap("reader.close")
+    wait_for(lambda: app.element("reader.title") is None, what="reader closed")
+
+    # Expanding a table while the message is still streaming updates the viewer live.
+    before_stream = app.messages("builder")[-1]["id"]
+    app.post("/send", {"agent": "builder", "text": "stream table"})
+    released = False
+    try:
+        streaming_msg = wait_for(
+            lambda: next((m for m in app.messages("builder") if m["id"] > before_stream and m["role"] == "agent"), None),
+            what="streaming table message started",
+        )
+        stream_block = f"{streaming_msg['id']}.1"
+        wait_for(lambda: app.element(f"table.expand.{stream_block}"), what="streaming expand button")
+        app.tap(f"table.expand.{stream_block}")
+        stream_title = wait_for(lambda: app.element("reader.title"), what="streaming table viewer opened")
+        assert stream_title["label"] == "Table · 3 × 1", f"unexpected streaming title: {stream_title!r}"
+
+        fake.post("/admin/release", {})
+        released = True
+        wait_for(
+            lambda: (el := app.element("reader.title")) and el["label"] == "Table · 3 × 3",
+            what="live-updated 3-row table in open viewer",
+        )
+        app.tap("reader.copy.csv")
+        wait_for(
+            lambda: "Search,eu-west,112ms" in app.get("/clipboard").json()["text"],
+            what="CSV copy reflects streamed rows",
+        )
+        app.tap("reader.close")
+        wait_for(lambda: app.element("reader.title") is None, what="streaming reader closed")
+    finally:
+        if not released:
+            fake.post("/admin/release", {})

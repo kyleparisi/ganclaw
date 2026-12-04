@@ -363,6 +363,358 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(Segment.parse("```go\nfunc"), [.code(info: "go", text: "func")], "unclosed fences render while streaming")
     }
 
+    func testSegmentTables() {
+        let md = """
+        Summary before:
+
+        | Service | Status | Latency | Notes |
+        | :--- | :---: | ---: | --- |
+        | API | **OK** | 42ms | `GET /health` |
+        | Worker | Degraded | 310ms | Retry queue<br>backing up |
+
+        After note.
+        """
+        let segments = Segment.parse(md)
+        XCTAssertEqual(segments.count, 3)
+        XCTAssertEqual(segments[0], .prose("Summary before:"))
+        XCTAssertEqual(segments[2], .prose("After note."))
+        guard case .table(let table) = segments[1] else {
+            return XCTFail("expected table segment")
+        }
+        XCTAssertEqual(table.headers, ["Service", "Status", "Latency", "Notes"])
+        XCTAssertEqual(table.alignments, [.leading, .center, .trailing, .leading])
+        XCTAssertEqual(table.rows, [
+            ["API", "**OK**", "42ms", "`GET /health`"],
+            ["Worker", "Degraded", "310ms", "Retry queue<br>backing up"],
+        ])
+        XCTAssertTrue(table.raw.hasPrefix("| Service | Status | Latency | Notes |"))
+        XCTAssertEqual(
+            table.csv,
+            "Service,Status,Latency,Notes\nAPI,**OK**,42ms,`GET /health`\nWorker,Degraded,310ms,\"Retry queue\nbacking up\""
+        )
+    }
+
+    func testSegmentTableEdgeCases() {
+        // Escaped pipes (including inside code spans per GFM §4.10), empty cells, and ragged rows.
+        let special = """
+        | Expr | Meaning | Extra |
+        | --- | --- | --- |
+        | `a \\| b` | a \\| b | |
+        | short |
+        | one | two | three | four |
+        """
+        guard case .table(let t)? = Segment.parse(special).first else {
+            return XCTFail("expected table")
+        }
+        XCTAssertEqual(t.rows, [
+            ["`a | b`", "a | b", ""],
+            ["short", "", ""],
+            ["one", "two", "three"],
+        ])
+
+        // Tables without outer pipes.
+        let bare = "Name | Value\n--- | ---:\nAlpha | 10"
+        guard case .table(let bareTable)? = Segment.parse(bare).first else {
+            return XCTFail("expected bare table")
+        }
+        XCTAssertEqual(bareTable.headers, ["Name", "Value"])
+        XCTAssertEqual(bareTable.alignments, [.leading, .trailing])
+        XCTAssertEqual(bareTable.rows, [["Alpha", "10"]])
+
+        // Single-column table with pipe-free header and piped delimiter (GFM),
+        // including 1-dash and 2-dash delimiters.
+        let singleCol = "Name\n| --- |\nAlice\nBob"
+        guard case .table(let singleTable)? = Segment.parse(singleCol).first else {
+            return XCTFail("expected single-column table")
+        }
+        XCTAssertEqual(singleTable.headers, ["Name"])
+        XCTAssertEqual(singleTable.alignments, [.leading])
+        XCTAssertEqual(singleTable.rows, [["Alice"], ["Bob"]])
+
+        guard case .table(let oneDash)? = Segment.parse("| Name |\n| - |\n| Alice |").first else {
+            return XCTFail("expected 1-dash single-column table")
+        }
+        XCTAssertEqual(oneDash.headers, ["Name"])
+        XCTAssertEqual(oneDash.rows, [["Alice"]])
+
+        guard case .table(let twoDash)? = Segment.parse("| Name |\n| --: |\n| Alice |").first else {
+            return XCTFail("expected 2-dash single-column table")
+        }
+        XCTAssertEqual(twoDash.alignments, [.trailing])
+        XCTAssertEqual(twoDash.rows, [["Alice"]])
+
+        // Setext-style underline without pipes stays prose.
+        let setext = "Heading\n---\nBody"
+        XCTAssertEqual(Segment.parse(setext), [.prose(setext)])
+
+        // Empty block markers cannot be table headers and terminate tables.
+        let emptyHeadingHeader = "#\n| --- |\nAlice"
+        XCTAssertEqual(Segment.parse(emptyHeadingHeader), [.prose(emptyHeadingHeader)])
+        let emptyListHeader = "-\n| --- |\nAlice"
+        XCTAssertEqual(Segment.parse(emptyListHeader), [.prose(emptyListHeader)])
+        let terminatedByEmptyMarkers = "| A | B |\n| --- | --- |\n| 1 | 2 |\n#\n-"
+        let termSegments = Segment.parse(terminatedByEmptyMarkers)
+        XCTAssertEqual(termSegments.count, 2)
+        if case .table(let termTable) = termSegments[0] {
+            XCTAssertEqual(termTable.rows, [["1", "2"]])
+        } else {
+            XCTFail("expected table before empty markers")
+        }
+        XCTAssertEqual(termSegments[1], .prose("#\n-"))
+
+        // Four-space-indented code blocks with table-shaped lines stay prose, not tables.
+        let indented = "    | A | B |\n    | --- | --- |\n    | 1 | 2 |"
+        XCTAssertEqual(Segment.parse(indented), [.prose(indented.trimmingCharacters(in: .whitespacesAndNewlines))])
+
+        // HTML blocks cannot become table headers and terminate preceding tables.
+        let htmlHeader = "<div>\n| --- |\nAlice"
+        XCTAssertEqual(Segment.parse(htmlHeader), [.prose(htmlHeader)])
+        let htmlAfterTable = "| A | B |\n| --- | --- |\n| 1 | 2 |\n<div>\nhello\n</div>"
+        let htmlSegments = Segment.parse(htmlAfterTable)
+        XCTAssertEqual(htmlSegments.count, 2)
+        if case .table(let htmlTable) = htmlSegments[0] {
+            XCTAssertEqual(htmlTable.rows, [["1", "2"]])
+        } else {
+            XCTFail("expected table before HTML block")
+        }
+        XCTAssertEqual(htmlSegments[1], .prose("<div>\nhello\n</div>"))
+
+        // Inline HTML inside table cells still parses as table rows.
+        let inlineHTML = "| Label | Value |\n| --- | --- |\n<b>Total</b> | 10"
+        guard case .table(let inlineHTMLTable)? = Segment.parse(inlineHTML).first else {
+            return XCTFail("expected table with inline HTML cell")
+        }
+        XCTAssertEqual(inlineHTMLTable.rows, [["<b>Total</b>", "10"]])
+
+        // Tables inside tilde-fenced code blocks stay code, not tables.
+        let tildeFenced = "~~~markdown\n| A | B |\n| --- | --- |\n| 1 | 2 |\n~~~"
+        XCTAssertEqual(Segment.parse(tildeFenced), [.code(info: "markdown", text: "| A | B |\n| --- | --- |\n| 1 | 2 |")])
+
+        // Tables inside HTML blocks (block tag, comment, raw tag, CDATA, PI, declaration)
+        // stay prose, while tables after the closing boundary parse normally.
+        let divWithTableThenReal = """
+        <div>
+        | A | B |
+        | --- | --- |
+        | 1 | 2 |
+        </div>
+
+        | Real | Col |
+        | --- | --- |
+        | x | y |
+        """
+        let divSegments = Segment.parse(divWithTableThenReal)
+        XCTAssertEqual(divSegments.count, 2)
+        XCTAssertEqual(divSegments[0], .prose("<div>\n| A | B |\n| --- | --- |\n| 1 | 2 |\n</div>"))
+        if case .table(let realTable) = divSegments[1] {
+            XCTAssertEqual(realTable.headers, ["Real", "Col"])
+            XCTAssertEqual(realTable.rows, [["x", "y"]])
+        } else {
+            XCTFail("expected table after HTML block ends")
+        }
+
+        let commentBlock = "<!--\n| A | B |\n| --- | --- |\n| 1 | 2 |\n-->\n| After | OK |\n| --- | --- |\n| 3 | 4 |"
+        let commentSegs = Segment.parse(commentBlock)
+        XCTAssertEqual(commentSegs.count, 2)
+        XCTAssertEqual(commentSegs[0], .prose("<!--\n| A | B |\n| --- | --- |\n| 1 | 2 |\n-->"))
+        if case .table(let afterComment) = commentSegs[1] {
+            XCTAssertEqual(afterComment.rows, [["3", "4"]])
+        } else {
+            XCTFail("expected table after HTML comment")
+        }
+
+        let preBlock = "<pre>\n| A | B |\n| --- | --- |\n\n| 1 | 2 |\n</pre>\n| After | Pre |\n| --- | --- |\n| 5 | 6 |"
+        let preSegs = Segment.parse(preBlock)
+        XCTAssertEqual(preSegs.count, 2)
+        if case .table(let afterPre) = preSegs[1] {
+            XCTAssertEqual(afterPre.rows, [["5", "6"]])
+        } else {
+            XCTFail("expected table after </pre>")
+        }
+
+        let cdataBlock = "<![CDATA[\n| A | B |\n| --- | --- |\n]]>\n| C | D |\n| --- | --- |\n| 7 | 8 |"
+        let cdataSegs = Segment.parse(cdataBlock)
+        XCTAssertEqual(cdataSegs.count, 2)
+        if case .table(let afterCdata) = cdataSegs[1] {
+            XCTAssertEqual(afterCdata.rows, [["7", "8"]])
+        } else {
+            XCTFail("expected table after CDATA")
+        }
+
+        let piBlock = "<?xml\n| A | B |\n| --- | --- |\n?>\n| P | I |\n| --- | --- |\n| 9 | 0 |"
+        let piSegs = Segment.parse(piBlock)
+        XCTAssertEqual(piSegs.count, 2)
+        if case .table(let afterPI) = piSegs[1] {
+            XCTAssertEqual(afterPI.rows, [["9", "0"]])
+        } else {
+            XCTFail("expected table after processing instruction")
+        }
+
+        let declBlock = "<!DOCTYPE\n| A | B |\n| --- | --- |\n>\n| D | E |\n| --- | --- |\n| 1 | 2 |"
+        let declSegs = Segment.parse(declBlock)
+        XCTAssertEqual(declSegs.count, 2)
+        if case .table(let afterDecl) = declSegs[1] {
+            XCTAssertEqual(afterDecl.rows, [["1", "2"]])
+        } else {
+            XCTFail("expected table after declaration")
+        }
+
+        // Fences inside an active HTML comment do not reset HTML block tracking.
+        let fencedInsideComment = "<!--\n~~~\ncode\n~~~\n| A | B |\n| --- | --- |\n| 1 | 2 |\n-->\n| After | OK |\n| --- | --- |\n| 3 | 4 |"
+        let commentFenceSegs = Segment.parse(fencedInsideComment)
+        XCTAssertEqual(commentFenceSegs.count, 2)
+        XCTAssertEqual(commentFenceSegs[0], .prose("<!--\n~~~\ncode\n~~~\n| A | B |\n| --- | --- |\n| 1 | 2 |\n-->"))
+        if case .table(let afterCommentFence) = commentFenceSegs[1] {
+            XCTAssertEqual(afterCommentFence.rows, [["3", "4"]])
+        } else {
+            XCTFail("expected table after HTML comment containing fences")
+        }
+
+        // CommonMark type 7 HTML blocks (standalone complete opening/closing tags)
+        // absorb table-shaped lines until a blank line, but cannot interrupt a paragraph.
+        let type7Open = "<custom-box class=\"x\">\n| A | B |\n| --- | --- |\n| 1 | 2 |\n</custom-box>\n\n| Real | T |\n| --- | --- |\n| a | b |"
+        let type7Segs = Segment.parse(type7Open)
+        XCTAssertEqual(type7Segs.count, 2)
+        XCTAssertEqual(type7Segs[0], .prose("<custom-box class=\"x\">\n| A | B |\n| --- | --- |\n| 1 | 2 |\n</custom-box>"))
+        if case .table(let afterType7) = type7Segs[1] {
+            XCTAssertEqual(afterType7.rows, [["a", "b"]])
+        } else {
+            XCTFail("expected table after type 7 HTML block")
+        }
+
+        let type7Close = "</span>\n| A | B |\n| --- | --- |\n| 1 | 2 |"
+        XCTAssertEqual(Segment.parse(type7Close), [.prose(type7Close)])
+
+        // Type 7 cannot interrupt a paragraph: a table immediately after a paragraph + <span> still parses.
+        let type7AfterPara = "Paragraph line\n<span>\n| A | B |\n| --- | --- |\n| 1 | 2 |"
+        let type7ParaSegs = Segment.parse(type7AfterPara)
+        XCTAssertEqual(type7ParaSegs.count, 2)
+        XCTAssertEqual(type7ParaSegs[0], .prose("Paragraph line\n<span>"))
+        if case .table(let tableAfterType7Para) = type7ParaSegs[1] {
+            XCTAssertEqual(tableAfterType7Para.rows, [["1", "2"]])
+        } else {
+            XCTFail("expected table when type 7 tag could not interrupt preceding paragraph")
+        }
+
+        // Tables inside fenced code blocks stay code, never parsed as tables.
+        let fenced = "```markdown\n| A | B |\n| --- | --- |\n| 1 | 2 |\n```"
+        XCTAssertEqual(Segment.parse(fenced), [.code(info: "markdown", text: "| A | B |\n| --- | --- |\n| 1 | 2 |")])
+
+        // Plain prose containing pipes without a valid delimiter row stays prose.
+        let prose = "Run a | b\nnext line | here"
+        XCTAssertEqual(Segment.parse(prose), [.prose(prose)])
+
+        // Streaming header + delimiter before body rows arrive still parses cleanly.
+        let streaming = "| Col A | Col B |\n| --- | --- |"
+        guard case .table(let partial)? = Segment.parse(streaming).first else {
+            return XCTFail("expected partial streaming table")
+        }
+        XCTAssertEqual(partial.headers, ["Col A", "Col B"])
+        XCTAssertEqual(partial.rows, [])
+
+        // CSV escapes commas and quotes per RFC 4180.
+        let csvTable = MarkdownTable(
+            headers: ["Item", "Quote"],
+            alignments: [.leading, .leading],
+            rows: [["A, B", "Say \"hi\""]],
+            raw: ""
+        )
+        XCTAssertEqual(csvTable.csv, "Item,Quote\n\"A, B\",\"Say \"\"hi\"\"\"")
+    }
+
+    func testSegmentTableBackslashesAndPipeFreeBodyRows() {
+        // Odd vs even backslash runs before pipes in both headers and body rows.
+        let slashes = """
+        | Escaped \\| Header | Trailing \\\\| Real Col |
+        | --- | --- | --- |
+        | a \\| b | end \\\\| right |
+        | a \\\\\\| b | end \\\\\\\\| right2 |
+        """
+        guard case .table(let slashTable)? = Segment.parse(slashes).first else {
+            return XCTFail("expected backslash table")
+        }
+        XCTAssertEqual(slashTable.headers, ["Escaped | Header", "Trailing \\\\", "Real Col"])
+        XCTAssertEqual(slashTable.rows, [
+            ["a | b", "end \\\\", "right"],
+            ["a \\\\| b", "end \\\\\\\\", "right2"],
+        ])
+
+        // Pipe-free ragged body row stays inside the table and preserves following rows.
+        let ragged = """
+        | Name | Value |
+        | --- | --- |
+        Alpha
+        | Beta | 2 |
+
+        After paragraph.
+        """
+        let segments = Segment.parse(ragged)
+        XCTAssertEqual(segments.count, 2)
+        guard case .table(let raggedTable) = segments[0] else {
+            return XCTFail("expected ragged table")
+        }
+        XCTAssertEqual(raggedTable.rows, [
+            ["Alpha", ""],
+            ["Beta", "2"],
+        ])
+        XCTAssertEqual(raggedTable.csv, "Name,Value\nAlpha,\nBeta,2")
+        XCTAssertEqual(segments[1], .prose("After paragraph."))
+    }
+
+    func testSegmentTableUnmatchedAndEscapedBackticks() {
+        // Unmatched backticks, escaped backticks, and code spans ending in a backslash
+        // all follow GFM §4.10 (cells split on unescaped pipes before inline parsing).
+        let unmatched = """
+        | `Status | Owner |
+        | --- | --- |
+        | `draft | approved |
+        | \\`literal | `ok \\| code` |
+        | `a \\| b\\` | next |
+        """
+        guard case .table(let table)? = Segment.parse(unmatched).first else {
+            return XCTFail("expected table with unmatched/escaped backticks")
+        }
+        XCTAssertEqual(table.headers, ["`Status", "Owner"])
+        XCTAssertEqual(table.rows, [
+            ["`draft", "approved"],
+            ["\\`literal", "`ok | code`"],
+            ["`a | b\\`", "next"],
+        ])
+
+        // Escaped backtick before a later real backtick must not swallow a pipe delimiter.
+        let escapedThenSingle = """
+        | Col A | Col B |
+        | --- | --- |
+        | \\`tick | `end |
+        """
+        guard case .table(let escapedTable)? = Segment.parse(escapedThenSingle).first else {
+            return XCTFail("expected escaped backtick table")
+        }
+        XCTAssertEqual(escapedTable.rows, [["\\`tick", "`end"]])
+    }
+
+    func testLiveStreamingTableUpdatesViaAppState() {
+        var s = AppState()
+        s.apply(.agentsLoaded([agent("infra")]))
+        s.apply(.threadLoaded("infra", [], .idle))
+        let partial = "Metrics:\n\n| Service | Latency |\n| --- | ---: |\n| API | 18ms |"
+        let full = partial + "\n| Worker | 64ms |"
+        s.apply(.event(ServerEvent(type: "message", message: msg(42, "infra", text: "", status: .streaming))))
+        s.apply(.event(ServerEvent(type: "delta", id: 42, thread: "infra", text: partial)))
+
+        let text1 = s.liveMessageText(id: 42)
+        XCTAssertEqual(text1, partial)
+        XCTAssertEqual(Segment.table(at: 0, in: text1 ?? "")?.rows, [["API", "18ms"]])
+
+        s.apply(.event(ServerEvent(type: "delta", id: 42, thread: "infra", text: full)))
+        let text2 = s.liveMessageText(id: 42)
+        XCTAssertEqual(text2, full)
+        XCTAssertEqual(Segment.table(at: 0, in: text2 ?? "")?.rows, [["API", "18ms"], ["Worker", "64ms"]])
+
+        s.apply(.event(ServerEvent(type: "message", message: msg(42, "infra", text: full, status: .done))))
+        XCTAssertEqual(s.liveMessageText(id: 42), full)
+    }
+
     func testPairLink() {
         let link = PairLink(URL(string: "ganclaw://pair?code=GDK7-BGTN&server=https%3A%2F%2Fganclaw.example.com")!)
         XCTAssertEqual(link?.code, "GDK7-BGTN")
