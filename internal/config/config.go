@@ -84,8 +84,9 @@ type App struct {
 }
 
 // DriveMode configures an optional preferred provider and per-provider model
-// overrides for conversational drive-mode turns in the native app. Background
-// work (hand_off, ask_agent, scheduled jobs) keeps the agent's normal settings.
+// overrides for conversational drive-mode turns in the native app and for
+// delegated runs that explicitly request fast=true (hand_off, ask_agent, or
+// POST /v1/run). Regular background work keeps the agent's normal settings.
 type DriveMode struct {
 	// Provider prefers this configured provider for drive-mode turns, falling
 	// back to the remaining configured providers if it is unavailable.

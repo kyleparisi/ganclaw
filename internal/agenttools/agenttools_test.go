@@ -152,6 +152,19 @@ func TestTools(t *testing.T) {
 		assert.Equal(t, "task-1", out["task_id"])
 	})
 
+	t.Run("ask_agent forwards fast flag when requested", func(t *testing.T) {
+		cs := connect(t, Deps{Run: func(ctx context.Context, req api.RunRequest) (api.RunResponse, error) {
+			assert.Equal(t, api.RunRequest{Agent: "support", Prompt: "Is CI green?", Fast: true, Source: "ask"}, req)
+			return api.RunResponse{OK: true, Provider: "codex", Text: "Yes."}, nil
+		}})
+
+		out, isErr := call(t, cs, "ask_agent", map[string]any{"agent": "support", "prompt": "Is CI green?", "fast": true})
+
+		assert.False(t, isErr)
+		assert.Equal(t, "Yes.", out["answer"])
+		assert.Equal(t, "codex", out["provider"])
+	})
+
 	t.Run("hand_off can isolate background work from the app conversation", func(t *testing.T) {
 		cs := connect(t, Deps{Run: func(ctx context.Context, req api.RunRequest) (api.RunResponse, error) {
 			assert.Equal(t, api.RunRequest{Agent: "support", Prompt: "Investigate the alert", To: "app:support", Session: "drive-task-1", Job: "background", Async: true, Source: "handoff"}, req)
@@ -159,6 +172,17 @@ func TestTools(t *testing.T) {
 		}})
 		_, isErr := call(t, cs, "hand_off", map[string]any{"agent": "support", "prompt": "Investigate the alert", "to": "app:support", "session": "drive-task-1"})
 		assert.False(t, isErr)
+	})
+
+	t.Run("hand_off forwards fast flag when requested", func(t *testing.T) {
+		cs := connect(t, Deps{Run: func(ctx context.Context, req api.RunRequest) (api.RunResponse, error) {
+			assert.Equal(t, api.RunRequest{Agent: "support", Prompt: "Check open alerts", To: "app:support", Session: "drive-fast-1", Job: "background", Async: true, Fast: true, Source: "handoff"}, req)
+			return api.RunResponse{OK: true, Queued: true, TaskID: "task-2", Target: "app:support"}, nil
+		}})
+		out, isErr := call(t, cs, "hand_off", map[string]any{"agent": "support", "prompt": "Check open alerts", "to": "app:support", "session": "drive-fast-1", "fast": true})
+		assert.False(t, isErr)
+		assert.Equal(t, true, out["queued"])
+		assert.Equal(t, "task-2", out["task_id"])
 	})
 
 	t.Run("list_agents returns agents and contacts", func(t *testing.T) {

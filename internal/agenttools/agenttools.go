@@ -47,6 +47,7 @@ type AskIn struct {
 	Agent   string `json:"agent" jsonschema:"agent to ask; see list_agents"`
 	Prompt  string `json:"prompt" jsonschema:"the question or task, with all the context the other agent needs"`
 	Session string `json:"session,omitempty" jsonschema:"name to continue an earlier conversation with that agent; empty starts a fresh one"`
+	Fast    bool   `json:"fast,omitempty" jsonschema:"use the agent's faster, lower-cost model when configured; set true for quick lookups or simple questions, omit for coding, deep research, or complex reasoning. If fast switches providers, it has separate conversation history, so keep fast consistent when continuing a named session or use a fresh session"`
 }
 
 type AskOut struct {
@@ -77,6 +78,7 @@ type HandOffIn struct {
 	Agent   string `json:"agent" jsonschema:"agent to hand the task to; see list_agents"`
 	Prompt  string `json:"prompt" jsonschema:"the task, with all the context the other agent needs"`
 	To      string `json:"to" jsonschema:"contact who should receive that agent's reply, e.g. alex"`
+	Fast    bool   `json:"fast,omitempty" jsonschema:"use the agent's faster, lower-cost model when configured; set true for lightweight lookups, status checks, or simple tasks, omit for coding, deep research, or complex work. If fast switches providers, it has separate conversation history, so keep fast consistent when continuing a named session or use a fresh session"`
 }
 
 type HandOffOut struct {
@@ -115,7 +117,7 @@ func NewServer(d Deps, version string) *mcp.Server {
 		if in.Agent == "" || in.Prompt == "" {
 			return nil, AskOut{}, errors.New("agent and prompt are required")
 		}
-		resp, err := d.Run(ctx, api.RunRequest{Agent: in.Agent, Prompt: in.Prompt, Session: in.Session, Source: "ask"})
+		resp, err := d.Run(ctx, api.RunRequest{Agent: in.Agent, Prompt: in.Prompt, Session: in.Session, Fast: in.Fast, Source: "ask"})
 		return nil, AskOut{Agent: in.Agent, Provider: resp.Provider, Answer: resp.Text}, err
 	})
 
@@ -161,7 +163,7 @@ func NewServer(d Deps, version string) *mcp.Server {
 		if in.Agent == "" || in.Prompt == "" || in.To == "" {
 			return nil, HandOffOut{}, errors.New("agent, prompt and to are required")
 		}
-		req := api.RunRequest{Agent: in.Agent, Prompt: in.Prompt, To: in.To, Session: in.Session, Async: true, Source: "handoff"}
+		req := api.RunRequest{Agent: in.Agent, Prompt: in.Prompt, To: in.To, Session: in.Session, Async: true, Fast: in.Fast, Source: "handoff"}
 		if in.Session != "" {
 			// One "background" job in the app, not one per task; it also
 			// tells drive mode the result isn't an answer to a question.

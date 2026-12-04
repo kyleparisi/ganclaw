@@ -751,3 +751,249 @@ func TestGatewayFollowup(t *testing.T) {
 		assert.Equal(t, []string{"live reply", "CI passed"}, sent.all())
 	})
 }
+
+func TestGatewayRunFast(t *testing.T) {
+	subject := (*Gateway).Run
+	ctx := context.Background()
+
+	newFastGateway := func(t *testing.T, run runFunc) (*Gateway, *store.Store) {
+		t.Helper()
+		gctx, cancel := context.WithCancel(context.Background())
+		db := store.NewTestStore(t)
+		agents := map[string]agent.Agent{
+			"support": {
+				Name:      "support",
+				Workspace: "/ws/support",
+				Settings: provider.Settings{
+					CodexModel:       "gpt-full",
+					ClaudeModel:      "opus",
+					AntigravityModel: "gemini-pro",
+				},
+				Drive: agent.DriveSettings{
+					Provider: "codex",
+					Settings: provider.Settings{
+						CodexModel:       "gpt-mini",
+						ClaudeModel:      "haiku",
+						AntigravityModel: "gemini-flash",
+					},
+				},
+			},
+			"sales": {
+				Name:      "sales",
+				Workspace: "/ws/sales",
+				Settings: provider.Settings{
+					ClaudeModel: "opus",
+				},
+			},
+		}
+		r := router.New(gctx, router.Config{Agents: agents, Store: db, Run: run})
+		t.Cleanup(func() { cancel(); r.Wait() })
+		return &Gateway{
+			Ctx:    gctx,
+			Router: r,
+			Agents: agents,
+		}, db
+	}
+
+	t.Run("Fast run applies agent drive provider and model overrides without affecting normal runs", func(t *testing.T) {
+		var seen []provider.Request
+		gw, _ := newFastGateway(t, func(ctx context.Context, sessions provider.Sessions, req provider.Request) (string, provider.Result, error) {
+			seen = append(seen, req)
+			return "codex", provider.Result{Text: "ok"}, nil
+		})
+
+		_, err := subject(gw, ctx, api.RunRequest{Agent: "support", Prompt: "quick lookup", Fast: true, Source: "ask"}, nil)
+		require.NoError(t, err)
+		_, err = subject(gw, ctx, api.RunRequest{Agent: "support", Prompt: "deep task", Source: "ask"}, nil)
+		require.NoError(t, err)
+
+		require.Len(t, seen, 2)
+		assert.Empty(t, seen[0].Provider)
+		assert.Equal(t, "codex", seen[0].PreferProvider)
+		assert.Equal(t, provider.Settings{
+			CodexModel:       "gpt-mini",
+			ClaudeModel:      "haiku",
+			AntigravityModel: "gemini-flash",
+		}, seen[0].Settings)
+		assert.Empty(t, seen[1].Provider)
+		assert.Empty(t, seen[1].PreferProvider)
+		assert.Equal(t, provider.Settings{
+			CodexModel:       "gpt-full",
+			ClaudeModel:      "opus",
+			AntigravityModel: "gemini-pro",
+		}, seen[1].Settings)
+	})
+
+	t.Run("Fast async handoff applies agent drive overrides", func(t *testing.T) {
+		got := make(chan provider.Request, 1)
+		gw, db := newFastGateway(t, func(ctx context.Context, sessions provider.Sessions, req provider.Request) (string, provider.Result, error) {
+			got <- req
+			return "codex", provider.Result{Text: "All clear."}, nil
+		})
+		withApp(t, gw, db)
+
+		res, err := subject(gw, ctx, api.RunRequest{
+			Agent:   "support",
+			Prompt:  "check open alerts",
+			Session: "alerts-check",
+			Job:     store.BackgroundJob,
+			Async:   true,
+			Fast:    true,
+			Source:  "handoff",
+		}, &api.Target{Channel: "app", Bot: "support"})
+		require.NoError(t, err)
+		assert.NotEmpty(t, res.TaskID)
+
+		select {
+		case req := <-got:
+			assert.Equal(t, "codex", req.PreferProvider)
+			assert.Equal(t, "gpt-mini", req.Settings.CodexModel)
+			assert.Equal(t, "haiku", req.Settings.ClaudeModel)
+			assert.Equal(t, "gemini-flash", req.Settings.AntigravityModel)
+		case <-time.After(2 * time.Second):
+			t.Fatal("fast async handoff did not run")
+		}
+		require.Eventually(t, func() bool { return gw.Router.Active() == 0 }, 2*time.Second, 5*time.Millisecond)
+	})
+
+	t.Run("Fast run without configured drive overrides falls back to agent defaults", func(t *testing.T) {
+		var got provider.Request
+		gw, _ := newFastGateway(t, func(ctx context.Context, sessions provider.Sessions, req provider.Request) (string, provider.Result, error) {
+			got = req
+			return "claude", provider.Result{Text: "ok"}, nil
+		})
+
+		_, err := subject(gw, ctx, api.RunRequest{Agent: "sales", Prompt: "quick question", Fast: true, Source: "ask"}, nil)
+		require.NoError(t, err)
+		assert.Empty(t, got.Provider)
+		assert.Empty(t, got.PreferProvider)
+		assert.Equal(t, provider.Settings{ClaudeModel: "opus"}, got.Settings)
+	})
+
+	t.Run("Fast run with pinned provider keeps pinned provider and applies fast model overrides", func(t *testing.T) {
+		var got provider.Request
+		gw, _ := newFastGateway(t, func(ctx context.Context, sessions provider.Sessions, req provider.Request) (string, provider.Result, error) {
+			got = req
+			return "claude", provider.Result{Text: "ok"}, nil
+		})
+
+		_, err := subject(gw, ctx, api.RunRequest{Agent: "support", Prompt: "quick question", Provider: "claude", Fast: true}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "claude", got.Provider)
+		assert.Empty(t, got.PreferProvider)
+		assert.Equal(t, "haiku", got.Settings.ClaudeModel)
+	})
+
+	t.Run("Review runs ignore fast overrides", func(t *testing.T) {
+		var got provider.Request
+		gw, _ := newFastGateway(t, func(ctx context.Context, sessions provider.Sessions, req provider.Request) (string, provider.Result, error) {
+			got = req
+			return "claude", provider.Result{Text: "looks good"}, nil
+		})
+
+		_, err := subject(gw, ctx, api.RunRequest{Agent: "support", Prompt: "review diff", Provider: "claude", Fast: true, Source: "review"}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "claude", got.Provider)
+		assert.Empty(t, got.PreferProvider)
+		assert.Equal(t, "opus", got.Settings.ClaudeModel)
+		assert.True(t, got.Settings.NoMCP)
+	})
+
+	t.Run("Named session keeps continuity across fast and normal turns when using model-only overrides", func(t *testing.T) {
+		gctx, cancel := context.WithCancel(context.Background())
+		db := store.NewTestStore(t)
+		agents := map[string]agent.Agent{
+			"support": {
+				Name:      "support",
+				Workspace: "/ws/support",
+				Settings:  provider.Settings{ClaudeModel: "opus"},
+				Drive: agent.DriveSettings{
+					Settings: provider.Settings{ClaudeModel: "haiku"},
+				},
+			},
+		}
+		var seenModels []string
+		var seenSessions []string
+		r := router.New(gctx, router.Config{
+			Agents: agents,
+			Store:  db,
+			Run: func(ctx context.Context, sessions provider.Sessions, req provider.Request) (string, provider.Result, error) {
+				seenModels = append(seenModels, req.Settings.ClaudeModel)
+				seenSessions = append(seenSessions, sessions["claude"])
+				if sessions["claude"] == "" {
+					sessions["claude"] = "claude-sess-1"
+				}
+				return "claude", provider.Result{Text: "ok"}, nil
+			},
+		})
+		t.Cleanup(func() { cancel(); r.Wait() })
+		gw := &Gateway{Ctx: gctx, Router: r, Agents: agents}
+
+		_, err := subject(gw, ctx, api.RunRequest{Agent: "support", Prompt: "turn 1", Session: "case-1", Fast: true, Source: "ask"}, nil)
+		require.NoError(t, err)
+		_, err = subject(gw, ctx, api.RunRequest{Agent: "support", Prompt: "turn 2", Session: "case-1", Source: "ask"}, nil)
+		require.NoError(t, err)
+
+		assert.Equal(t, []string{"haiku", "opus"}, seenModels)
+		assert.Equal(t, []string{"", "claude-sess-1"}, seenSessions)
+	})
+
+	t.Run("Named session keeps separate per-provider histories when fast selects a different provider", func(t *testing.T) {
+		var seen []struct {
+			prefer      string
+			codexSess   string
+			claudeSess  string
+			codexModel  string
+			claudeModel string
+		}
+		gw, db := newFastGateway(t, func(ctx context.Context, sessions provider.Sessions, req provider.Request) (string, provider.Result, error) {
+			seen = append(seen, struct {
+				prefer      string
+				codexSess   string
+				claudeSess  string
+				codexModel  string
+				claudeModel string
+			}{
+				prefer:      req.PreferProvider,
+				codexSess:   sessions["codex"],
+				claudeSess:  sessions["claude"],
+				codexModel:  req.Settings.CodexModel,
+				claudeModel: req.Settings.ClaudeModel,
+			})
+			if req.PreferProvider == "codex" {
+				if sessions["codex"] == "" {
+					sessions["codex"] = "codex-sess-1"
+				}
+				return "codex", provider.Result{Text: "fast reply"}, nil
+			}
+			if sessions["claude"] == "" {
+				sessions["claude"] = "claude-sess-1"
+			}
+			return "claude", provider.Result{Text: "normal reply"}, nil
+		})
+
+		_, err := subject(gw, ctx, api.RunRequest{Agent: "support", Prompt: "fast 1", Session: "case-2", Fast: true, Source: "ask"}, nil)
+		require.NoError(t, err)
+		_, err = subject(gw, ctx, api.RunRequest{Agent: "support", Prompt: "normal 1", Session: "case-2", Source: "ask"}, nil)
+		require.NoError(t, err)
+		_, err = subject(gw, ctx, api.RunRequest{Agent: "support", Prompt: "fast 2", Session: "case-2", Fast: true, Source: "ask"}, nil)
+		require.NoError(t, err)
+
+		require.Len(t, seen, 3)
+		assert.Equal(t, "codex", seen[0].prefer)
+		assert.Equal(t, "", seen[0].codexSess)
+		assert.Equal(t, "gpt-mini", seen[0].codexModel)
+
+		assert.Equal(t, "", seen[1].prefer)
+		assert.Equal(t, "", seen[1].claudeSess, "different provider starts its own history")
+		assert.Equal(t, "opus", seen[1].claudeModel)
+
+		assert.Equal(t, "codex", seen[2].prefer)
+		assert.Equal(t, "codex-sess-1", seen[2].codexSess, "returning to fast resumes the fast provider session")
+		assert.Equal(t, "gpt-mini", seen[2].codexModel)
+
+		saved, err := db.Sessions(ctx, JobKey("support", "case-2"))
+		require.NoError(t, err)
+		assert.Equal(t, provider.Sessions{"codex": "codex-sess-1", "claude": "claude-sess-1"}, saved)
+	})
+}

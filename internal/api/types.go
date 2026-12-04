@@ -61,6 +61,12 @@ type RunRequest struct {
 	Heartbeat bool `json:"heartbeat,omitempty"`
 	// Async queues the run and returns immediately with queued=true.
 	Async bool `json:"async,omitempty"`
+	// Fast prefers the agent's faster/lower-cost drive provider and model
+	// overrides when configured, falling back to normal defaults otherwise.
+	// If the drive override selects a different provider, that provider keeps
+	// its own session history, so callers continuing a named session should
+	// keep Fast consistent across turns.
+	Fast bool `json:"fast,omitempty"`
 	// Source classifies the caller for live run visibility (e.g. "ask", "handoff", "followup", "review").
 	Source string `json:"source,omitempty"`
 	// Provider pins the turn to one configured provider (e.g. "claude", "codex",

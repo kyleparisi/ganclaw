@@ -247,6 +247,12 @@ func (g *Gateway) Run(ctx context.Context, req api.RunRequest, t *api.Target) (r
 	m.RunKind = runKind(req, t)
 	m.RunLabel = runLabel(req)
 	m.Provider = prov
+	if req.Fast && req.Source != "review" {
+		if prov == "" {
+			m.PreferProvider = a.Drive.Provider
+		}
+		m.Settings = a.Drive.Settings
+	}
 	m.ReadOnly = req.ReadOnly
 	if req.Source == "review" {
 		m.ReadOnly = true
