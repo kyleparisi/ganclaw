@@ -114,7 +114,8 @@ extension DeviceClient {
     }
 }
 
-/// Permission is requested only from the Notifications setting, after pairing.
+/// Permission is requested only from the Notifications setting, after pairing
+/// (or once on first paired launch on macOS).
 @MainActor
 struct NotificationClient {
     var setBadge: (Int) async -> Void = { _ in }
@@ -124,6 +125,14 @@ struct NotificationClient {
     var isDenied: () async -> Bool = { false }
     /// Opens Ganclaw's page in system Settings.
     var openSystemSettings: () -> Void = {}
+    /// Delivers a local notification (macOS desktop alerts from live WebSocket events).
+    var post: (LocalNotification) async -> Void = { _ in }
+    /// Removes delivered notifications for a thread once it has been read.
+    var clearThread: (String) async -> Void = { _ in }
+    /// True when the app is active in the foreground with a visible main window.
+    var isAppActive: () -> Bool = { false }
+    /// True on iOS (APNs device token registration); false on macOS (local notifications).
+    var usesRemotePush: Bool = true
     var observe: (@escaping @MainActor (String) -> Void, @escaping @MainActor (String) -> Void, @escaping @MainActor (String) -> Void) -> Void
     static var inert: NotificationClient {
         NotificationClient(enable: {}, registerIfAuthorized: { false }, observe: { _, _, _ in })
