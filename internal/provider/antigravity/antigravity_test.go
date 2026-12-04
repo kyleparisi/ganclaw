@@ -443,3 +443,33 @@ func TestPermissionRequests(t *testing.T) {
 		assert.Equal(t, "yes", allowed["result"].(map[string]any)["outcome"].(map[string]any)["optionId"])
 	})
 }
+
+func TestQuotaNoticeFallsBack(t *testing.T) {
+	const notice = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 81h35m26s."
+	const transcript = `{"id":1,"result":{}}
+{"id":2,"result":{"sessionId":"s1"}}
+{"id":3,"result":{}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"` + notice + `"}}}}
+{"id":5,"result":{"stopReason":"end_turn"}}`
+	p := New(Config{Exec: procexec.Exec{Start: func(context.Context, procexec.Cmd) (*procexec.Proc, error) {
+		input, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+		if err != nil {
+			return nil, err
+		}
+		return &procexec.Proc{Stdin: input, Stdout: strings.NewReader(transcript), Wait: func() error { return nil }}, nil
+	}}})
+	fallback := &provider.Funcs{ProviderName: "fallback", RunFunc: func(context.Context, provider.Request) (provider.Result, error) {
+		return provider.Result{Text: "answer"}, nil
+	}}
+	chain := &provider.Chain{Providers: []provider.Provider{p, fallback}}
+	sessions := provider.Sessions{}
+	name, result, err := chain.Run(context.Background(), sessions, provider.Request{Cwd: t.TempDir(), OnDelta: func(s string) {
+		t.Errorf("unexpected quota notice streamed: %q", s)
+	}})
+	require.NoError(t, err)
+	assert.Equal(t, "fallback", name)
+	assert.Equal(t, "answer", result.Text)
+	assert.Equal(t, "s1", sessions["antigravity"])
+	assert.WithinDuration(t, time.Now().Add(81*time.Hour+35*time.Minute+26*time.Second), chain.Status(context.Background())[0].CoolingDownUntil, time.Second)
+	assert.NoError(t, quotaNoticeError(notice+" Here is how fallback works."))
+}

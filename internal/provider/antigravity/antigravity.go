@@ -120,6 +120,33 @@ func turnError(err error) error {
 	return err
 }
 
+// Antigravity can deliver its quota notice as a successful assistant message.
+type quotaNotice struct {
+	message string
+	reset   time.Time
+}
+
+func (e *quotaNotice) Error() string      { return "antigravity: " + e.message }
+func (e *quotaNotice) Unwrap() error      { return provider.ErrUnavailable }
+func (e *quotaNotice) RetryAt() time.Time { return e.reset }
+
+func quotaNoticeError(text string) error {
+	message := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(text, "⚠️"), "⚠"))
+	const prefix = "Individual quota reached. Please upgrade your subscription to increase your limits."
+	if message == prefix {
+		return &quotaNotice{message: message}
+	}
+	delay, ok := strings.CutPrefix(message, prefix+" Resets in ")
+	if !ok {
+		return nil
+	}
+	d, err := time.ParseDuration(strings.TrimSuffix(delay, "."))
+	if err != nil || d < 0 {
+		return nil
+	}
+	return &quotaNotice{message: message, reset: time.Now().Add(d)}
+}
+
 type client struct {
 	enc     *json.Encoder
 	dec     *json.Decoder
@@ -403,7 +430,11 @@ func (p *Provider) Run(ctx context.Context, req provider.Request) (provider.Resu
 	if result.StopReason != "end_turn" {
 		return res, fmt.Errorf("antigravity: %w: stopped: %s", provider.ErrUnavailable, result.StopReason)
 	}
-	res.Text = strings.TrimSpace(c.text.String())
+	text := strings.TrimSpace(c.text.String())
+	if err := quotaNoticeError(text); err != nil {
+		return res, err
+	}
+	res.Text = text
 	if res.Text == "" {
 		return res, fmt.Errorf("antigravity: %w: no response text", provider.ErrUnavailable)
 	}
