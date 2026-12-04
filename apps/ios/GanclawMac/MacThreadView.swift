@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 struct MacThreadView: View {
     var agent: String
     @Environment(AppStore.self) private var store
-    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.controlActiveState) private var controlActiveState
     @State private var unreadBoundary: Int64?
     @State private var capturedBoundary = false
     @State private var atBottom = false
@@ -72,8 +72,8 @@ struct MacThreadView: View {
             focusRequest += 1
             if !t.loaded { await store.loadThread(agent) }
         }
-        .task(id: "\(atBottom)-\(scenePhase)-\(t.messages.last?.id ?? 0)-\(t.messages.last?.status.rawValue ?? "")") {
-            guard atBottom, scenePhase == .active, let last = t.messages.last else { return }
+        .task(id: "\(atBottom)-\(controlActiveState)-\(t.messages.last?.id ?? 0)-\(t.messages.last?.status.rawValue ?? "")") {
+            guard atBottom, controlActiveState == .key, let last = t.messages.last else { return }
             do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
             await store.markRead(agent, through: last.id)
         }
@@ -213,7 +213,7 @@ struct MacThreadView: View {
     }
 
     private func markLatestRead(_ t: ThreadState) {
-        guard scenePhase == .active, let last = t.messages.last else { return }
+        guard controlActiveState == .key, let last = t.messages.last else { return }
         Task { await store.markRead(agent, through: last.id) }
     }
 

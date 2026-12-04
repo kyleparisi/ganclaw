@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// The native macOS app. It shares the iOS app's state, networking and
@@ -6,17 +7,37 @@ import SwiftUI
 /// menu commands, and a Settings window.
 @main
 struct GanclawMacApp: App {
+    @NSApplicationDelegateAdaptor(MacNotificationDelegate.self) private var appDelegate
     @State private var store = AppStore(platform: .live())
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
         Window("Ganclaw", id: "main") {
             MacRootView()
                 .environment(store)
                 .frame(minWidth: 760, minHeight: 520)
+                .background(MacMainWindowTracker().frame(width: 0, height: 0).allowsHitTesting(false))
+                .onAppear {
+                    MacNotificationDelegate.openMainWindow = { openWindow(id: "main") }
+                }
+                .task(id: store.state.connection != .unpaired) {
+                    guard store.state.connection != .unpaired else { return }
+                    await store.syncNotifications(promptIfNotDetermined: true)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    guard store.state.connection != .unpaired else { return }
+                    Task {
+                        await store.syncNotifications()
+                        await store.refresh()
+                    }
+                }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active, store.state.connection != .unpaired {
-                        Task { await store.refresh() }
+                        Task {
+                            await store.syncNotifications()
+                            await store.refresh()
+                        }
                     }
                 }
                 .onOpenURL { url in

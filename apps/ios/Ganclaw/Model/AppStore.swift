@@ -26,6 +26,7 @@ final class AppStore {
     @ObservationIgnored private var announcements: [Announcement] = []
     private struct Announcement { var thread: String; var id: Int64; var text: String }
     @ObservationIgnored private var announced: Set<Int64> = []
+    @ObservationIgnored private var notifiedMessageIDs: Set<Int64> = []
     @ObservationIgnored private var ttsTask: Task<Void, Never>?
     private struct PrefetchedTTS {
         let thread: String
@@ -60,12 +61,23 @@ final class AppStore {
                     self.send(.notifications(.failed, error: "The server didn't accept this phone's registration. Check your connection and try again."))
                 }
             }
-        }, { [weak self] thread in
+        }, { [weak self] target in
             guard let self, self.client != nil else { return }
             Task {
                 await self.refresh()
-                guard self.state.agents.contains(where: { $0.name == thread }) else { return }
-                self.openThread(thread)
+                if target.hasPrefix("job:") {
+                    let job = String(target.dropFirst(4))
+                    if self.state.jobs.contains(where: { $0.name == job }) {
+                        #if os(macOS)
+                        self.select(.job(job))
+                        #else
+                        self.openJob(job)
+                        #endif
+                        return
+                    }
+                }
+                guard self.state.agents.contains(where: { $0.name == target }) else { return }
+                self.openThread(target)
             }
         }, { [weak self] message in self?.send(.notifications(.failed, error: message)) })
     }
@@ -343,35 +355,70 @@ final class AppStore {
         for task in draftUploadTasks.values { task.cancel() }
         draftUploadTasks = [:]
         draftAttachmentData = [:]
+        notifiedMessageIDs = []
         send(.unpaired(reason: reason == "" ? nil : reason))
     }
 
-    /// Asks iOS for permission, then registers; the token callback in
-    /// `init` reports `.on` once the server has it.
+    /// Asks the OS for notification permission. On iOS, the APNs token callback
+    /// in `init` flips state to `.on` once the server saves it; on macOS,
+    /// authorization immediately enables local notifications and badges.
     func enableNotifications() async {
         guard client != nil else { return }
         send(.notifications(.enabling))
-        do { try await platform.notifications.enable() }
+        do {
+            try await platform.notifications.enable()
+            if !platform.notifications.usesRemotePush {
+                send(.notifications(.on))
+                await platform.notifications.setBadge(state.totalUnread)
+            }
+        }
         catch PlatformError.denied { send(.notifications(.denied)) }
         catch { send(.notifications(.failed, error: describe(error))) }
     }
 
     func openNotificationSettings() { platform.notifications.openSystemSettings() }
 
+    /// Sends a local test notification on platforms that deliver local alerts.
+    func sendTestNotification() async {
+        guard !platform.notifications.usesRemotePush else { return }
+        let target = state.path.last.flatMap { route -> String? in
+            if case .thread(let a) = route { return a }
+            return nil
+        } ?? state.sortedAgents.first?.name ?? ""
+        await platform.notifications.post(LocalNotification(
+            id: "test-\(UUID().uuidString)",
+            title: "Ganclaw",
+            body: "Desktop notifications are working.",
+            thread: target,
+            job: nil
+        ))
+    }
+
     /// Runs on connect and every activation, so the setting reflects changes
-    /// made in system Settings and the server always has the current token.
-    func syncNotifications() async {
+    /// made in system Settings and (on iOS) the server always has the current token.
+    func syncNotifications(promptIfNotDetermined: Bool = false) async {
         guard let client else { return }
         if await platform.notifications.registerIfAuthorized() {
-            // Keep showing "on" while the refreshed token is sent.
-            if state.notifications != .on { send(.notifications(.enabling)) }
+            if !platform.notifications.usesRemotePush {
+                send(.notifications(.on))
+                await platform.notifications.setBadge(state.totalUnread)
+            } else if state.notifications != .on {
+                // Keep showing "on" while the refreshed token is sent.
+                send(.notifications(.enabling))
+            }
         } else {
             let denied = await platform.notifications.isDenied()
             // An enable in progress (prompt up, token on its way) isn't "off":
             // don't overwrite it, or remove the token it's about to register.
             if !denied && state.notifications == .enabling { return }
+            if !denied && promptIfNotDetermined && !platform.notifications.usesRemotePush {
+                await enableNotifications()
+                return
+            }
             send(.notifications(denied ? .denied : .off))
-            try? await client.removePush()
+            if platform.notifications.usesRemotePush {
+                try? await client.removePush()
+            }
         }
     }
 
@@ -440,14 +487,24 @@ final class AppStore {
     func markRead(_ agent: String, through id: Int64, heard: Bool = false) async {
         guard let client, id > (state.agent(agent)?.lastReadId ?? 0),
               heard || state.currentScreen == "thread:\(agent)" else { return }
-        do { send(.readState(agent, try await client.markRead(agent: agent, messageID: id))) }
+        do {
+            let read = try await client.markRead(agent: agent, messageID: id)
+            send(.readState(agent, read))
+            if read.unreadCount == 0 {
+                await platform.notifications.clearThread(agent)
+            }
+        }
         catch { fail(error, quiet: true) }
     }
 
     // MARK: Navigation
 
     func openThread(_ agent: String) {
+        #if os(macOS)
+        if state.path != [.thread(agent)] { send(.setPath([.thread(agent)])) }
+        #else
         if state.path.last != .thread(agent) { send(.push(.thread(agent))) }
+        #endif
         Task { await loadThread(agent) }
     }
 
@@ -761,16 +818,40 @@ final class AppStore {
             runsEventGeneration += 1
         }
         send(.event(e))
+        if e.type == "read", let thread = e.thread, let read = e.read, read.unreadCount == 0 {
+            Task { await platform.notifications.clearThread(thread) }
+        }
         if e.type == "delta", let id = e.id, let thread = e.thread {
             prefetchDriveTTS(id: id, thread: thread, text: e.text ?? "")
         }
-        if e.type == "message", let m = e.message {
-            speakIfDriveReply(m)
-            announceIfBackgroundResult(m)
-            if m.status != .streaming, prefetchedTTS?.thread == m.thread, prefetchedTTS?.messageID == m.id {
-                cancelPrefetchedTTS()
+        if (e.type == "message" || e.type == "job"), let m = e.message {
+            notifyIfIncoming(m)
+            if e.type == "message" {
+                speakIfDriveReply(m)
+                announceIfBackgroundResult(m)
+                if m.status != .streaming, prefetchedTTS?.thread == m.thread, prefetchedTTS?.messageID == m.id {
+                    cancelPrefetchedTTS()
+                }
             }
         }
+    }
+
+    private func notifyIfIncoming(_ m: AppMessage) {
+        guard !platform.notifications.usesRemotePush,
+              state.notifications == .on,
+              !notifiedMessageIDs.contains(m.id) else { return }
+        guard let note = LocalNotification.from(
+            message: m,
+            isAppActive: platform.notifications.isAppActive(),
+            activeRoute: state.path.last,
+            driveAgent: state.drive.active ? state.drive.agent : nil
+        ) else { return }
+        notifiedMessageIDs.insert(m.id)
+        if notifiedMessageIDs.count > 500 {
+            let cutoff = notifiedMessageIDs.sorted().dropLast(250)
+            notifiedMessageIDs.subtract(cutoff)
+        }
+        Task { await platform.notifications.post(note) }
     }
 
     private func handle(status s: EventStream.Status) {

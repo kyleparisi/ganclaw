@@ -181,6 +181,62 @@ final class PlatformClientTests: XCTestCase {
         XCTAssertNil(s.notificationError)
     }
 
+    func testLocalNotificationPlatformEnablesPostsDeduplicatesAndClears() async throws {
+        var p = pairedPlatform()
+        p.notifications.usesRemotePush = false
+        var authorized = false
+        var badges: [Int] = []
+        var posted: [LocalNotification] = []
+        var cleared: [String] = []
+        var active = false
+
+        p.notifications.enable = { authorized = true }
+        p.notifications.registerIfAuthorized = { authorized }
+        p.notifications.setBadge = { badges.append($0) }
+        p.notifications.post = { posted.append($0) }
+        p.notifications.clearThread = { cleared.append($0) }
+        p.notifications.isAppActive = { active }
+
+        let store = AppStore(platform: p)
+        store.send(.agentsLoaded([
+            AgentSummary(name: "support", state: .idle, lastMessage: nil, needsYou: false, lastReadId: 1, unreadCount: 2),
+        ]))
+        await store.enableNotifications()
+        XCTAssertEqual(store.state.notifications, .on)
+        XCTAssertEqual(badges.last, 2)
+
+        let reply = AppMessage(
+            id: 50, thread: "support", role: .agent, text: "Ready to review.",
+            files: [], actions: [], answer: nil, status: .done, job: nil,
+            replyTo: nil, provider: nil, createdAt: Date(), updatedAt: Date()
+        )
+        store.handle(event: ServerEvent(type: "message", message: reply))
+        // Duplicate event for the same message ID must not notify twice.
+        store.handle(event: ServerEvent(type: "message", message: reply))
+        for _ in 0..<40 where posted.isEmpty { try await Task.sleep(nanoseconds: 25_000_000) }
+        XCTAssertEqual(posted.count, 1)
+        XCTAssertEqual(posted.first?.id, "msg-50")
+        XCTAssertEqual(posted.first?.title, "Support")
+        XCTAssertEqual(posted.first?.body, "Ready to review.")
+
+        // Active foreground thread suppresses banners.
+        active = true
+        store.send(.setPath([.thread("support")]))
+        let foregroundReply = AppMessage(
+            id: 51, thread: "support", role: .agent, text: "Visible already.",
+            files: [], actions: [], answer: nil, status: .done, job: nil,
+            replyTo: nil, provider: nil, createdAt: Date(), updatedAt: Date()
+        )
+        store.handle(event: ServerEvent(type: "message", message: foregroundReply))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(posted.count, 1)
+
+        // Read event reaching 0 unread clears delivered notifications for that thread.
+        store.handle(event: ServerEvent(read: ReadState(lastReadId: 51, unreadCount: 0), type: "read", thread: "support"))
+        for _ in 0..<40 where cleared.isEmpty { try await Task.sleep(nanoseconds: 25_000_000) }
+        XCTAssertEqual(cleared, ["support"])
+    }
+
     func testUnpairClearsTheKeychain() {
         var cleared = false
         var p = Platform.inert

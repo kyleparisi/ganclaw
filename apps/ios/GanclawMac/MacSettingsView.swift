@@ -9,12 +9,14 @@ struct MacSettingsView: View {
         TabView {
             MacConnectionSettings()
                 .tabItem { Label("Connection", systemImage: "network") }
+            MacNotificationSettings()
+                .tabItem { Label("Notifications", systemImage: "bell.badge") }
             MacTypingSettings()
                 .tabItem { Label("Typing", systemImage: "keyboard") }
             MacVoiceSettings()
                 .tabItem { Label("Voice", systemImage: "waveform") }
         }
-        .frame(width: 500)
+        .frame(width: 520)
         .fixedSize(horizontal: false, vertical: true)
     }
 }
@@ -52,6 +54,89 @@ private struct MacConnectionSettings: View {
             Button("Unpair", role: .destructive) { store.unpair() }
         } message: {
             Text("You'll need a new pairing code to reconnect.")
+        }
+    }
+}
+
+private struct MacNotificationSettings: View {
+    @Environment(AppStore.self) private var store
+
+    var body: some View {
+        let paired = store.state.connection != .unpaired
+        let status = store.state.notifications
+        Form {
+            if !paired {
+                Text("Not paired. Pair this Mac from the main window to enable notifications.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Section {
+                    switch status {
+                    case .on:
+                        LabeledContent("Status") {
+                            Label("Notifications are on", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(Theme.teal)
+                        }
+                        HStack {
+                            Button("Open System Settings…") { store.openNotificationSettings() }
+                            Spacer()
+                            Button("Send Test Notification") { Task { await store.sendTestNotification() } }
+                        }
+                    case .enabling:
+                        LabeledContent("Status") {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Waiting for permission…").foregroundStyle(.secondary)
+                            }
+                        }
+                    case .denied:
+                        LabeledContent("Status") {
+                            Label("Blocked in System Settings", systemImage: "bell.slash")
+                                .foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            Spacer()
+                            Button("Open System Settings…") { store.openNotificationSettings() }
+                        }
+                    case .failed:
+                        LabeledContent("Status") {
+                            Label(store.state.notificationError ?? "Couldn't enable notifications.", systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(Theme.red)
+                        }
+                        HStack {
+                            Spacer()
+                            Button("Try Again") { Task { await store.enableNotifications() } }
+                        }
+                    case .off, .unknown:
+                        LabeledContent("Status") {
+                            Text("Off").foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            Spacer()
+                            Button("Turn On Notifications") { Task { await store.enableNotifications() } }
+                                .buttonStyle(.borderedProminent)
+                        }
+                    }
+                } footer: {
+                    Text(footerText(status))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .scrollDisabled(true)
+        .task {
+            if paired { await store.syncNotifications() }
+        }
+    }
+
+    private func footerText(_ status: NotificationStatus) -> String {
+        switch status {
+        case .on:
+            "Shows macOS banners, sounds, and the Dock unread badge for agent replies and failed scheduled jobs while Ganclaw is running."
+        case .denied:
+            "macOS is blocking alerts from Ganclaw. Enable Allow Notifications in System Settings › Notifications › Ganclaw, then return here."
+        default:
+            "Allow macOS notifications to get banners, sounds, and the Dock badge when agents reply or a scheduled job fails."
         }
     }
 }
