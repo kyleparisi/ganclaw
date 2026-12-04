@@ -15,7 +15,7 @@ struct MarkdownTable: Equatable, Hashable {
     /// Original Markdown table lines, preserved for lossless copying.
     var raw: String
 
-    /// RFC 4180 CSV representation of headers and rows.
+    /// CSV representation of headers and rows, preserving inline Markdown.
     var csv: String {
         ([headers] + rows)
             .map { $0.map(Self.csvField).joined(separator: ",") }
@@ -87,7 +87,18 @@ enum Segment: Equatable {
                 continue
             }
 
-            // 2. Inside an active HTML block: fences and tables are ignored until its close.
+            // Chat replies often place fenced examples immediately after HTML tags.
+            // Keep those examples readable even when the tag is not closed.
+            if let html = activeHTML, html.allowsFencedExamples,
+               let fence = parseFence(line: line, trimmed: trimmed) {
+                activeHTML = nil
+                flushProse()
+                code = (fence.char, fence.length, fence.info, [])
+                i += 1
+                continue
+            }
+
+            // 2. Inside an active HTML block: tables are ignored until its close.
             if let html = activeHTML {
                 prose.append(line)
                 if html.ends(on: line, trimmed: trimmed) {
@@ -186,7 +197,7 @@ enum Segment: Equatable {
     }
 
     private static func parseFence(line: String, trimmed: String) -> (char: Character, length: Int, info: String)? {
-        guard !isIndentedCode(line), let first = trimmed.first, first == "`" || first == "~" else {
+        guard let first = trimmed.first, first == "`" || first == "~" else {
             return nil
         }
         var length = 0
@@ -358,6 +369,13 @@ enum Segment: Equatable {
         case cdata
         case rawTag(String)
         case blockTag
+
+        var allowsFencedExamples: Bool {
+            switch self {
+            case .rawTag, .blockTag: true
+            default: false
+            }
+        }
 
         func ends(on line: String, trimmed: String) -> Bool {
             switch self {

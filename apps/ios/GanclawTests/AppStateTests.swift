@@ -363,6 +363,22 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(Segment.parse("```go\nfunc"), [.code(info: "go", text: "func")], "unclosed fences render while streaming")
     }
 
+    func testIndentedFencesAndFencesAfterHTMLTags() {
+        let nested = "1. Install:\n    ```bash\n    npm i\n    ```\nDone"
+        XCTAssertEqual(Segment.parse(nested), [
+            .prose("1. Install:"), .code(info: "bash", text: "    npm i"), .prose("Done")
+        ])
+        XCTAssertEqual(Segment.parse("```\ncode\n    ```\nDone"), [
+            .code(info: "", text: "code"), .prose("Done")
+        ])
+        XCTAssertEqual(Segment.parse("<details>\n```\ncode\n```\nDone"), [
+            .prose("<details>"), .code(info: "", text: "code"), .prose("Done")
+        ])
+        XCTAssertEqual(Segment.parse("<pre>\n```\ncode\n```\nDone"), [
+            .prose("<pre>"), .code(info: "", text: "code"), .prose("Done")
+        ])
+    }
+
     func testSegmentTables() {
         let md = """
         Summary before:
