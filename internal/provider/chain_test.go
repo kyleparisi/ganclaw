@@ -13,6 +13,30 @@ import (
 )
 
 func TestChainRun(t *testing.T) {
+	t.Run("Skips an unsupported request without cooling down the provider", func(t *testing.T) {
+		calls := 0
+		subject := &Chain{Providers: []Provider{
+			&Funcs{ProviderName: "ergo", RunFunc: func(_ context.Context, req Request) (Result, error) {
+				calls++
+				if len(req.Attachments) > 0 {
+					return Result{}, ErrUnsupported
+				}
+				return Result{Text: "text"}, nil
+			}},
+			&Funcs{ProviderName: "codex", RunFunc: func(_ context.Context, _ Request) (Result, error) {
+				return Result{Text: "image"}, nil
+			}},
+		}}
+		used, _, err := subject.Run(context.Background(), Sessions{}, Request{Attachments: []Attachment{{Kind: KindImage}}})
+		require.NoError(t, err)
+		assert.Equal(t, "codex", used)
+		used, _, err = subject.Run(context.Background(), Sessions{}, Request{})
+		require.NoError(t, err)
+		assert.Equal(t, "ergo", used)
+		assert.Equal(t, 2, calls)
+		_, _, err = subject.Run(context.Background(), Sessions{}, Request{Provider: "ergo", Attachments: []Attachment{{Kind: KindImage}}})
+		assert.ErrorIs(t, err, ErrUnsupported)
+	})
 	t.Run("First provider answers", func(t *testing.T) {
 		subject := &Chain{Providers: []Provider{
 			&Funcs{ProviderName: "codex", RunFunc: func(ctx context.Context, req Request) (Result, error) {

@@ -359,6 +359,33 @@ func buildChain(ctx context.Context, cfg *config.Config, log *slog.Logger) (*pro
 	}
 	for _, name := range cfg.Providers {
 		switch name {
+		case "ergo":
+			token, ok := os.LookupEnv("AWS_BEARER_TOKEN_BEDROCK")
+			if !ok || token == "" {
+				closeAll()
+				return nil, nil, errors.New("ergo: AWS_BEARER_TOKEN_BEDROCK is required")
+			}
+			home := filepath.Join(cfg.StateDir, "ergo-codex")
+			if err := os.MkdirAll(home, 0o700); err != nil {
+				closeAll()
+				return nil, nil, fmt.Errorf("ergo: create session directory: %w", err)
+			}
+			overrides := ergoOverrides(cfg, servers)
+			p, err := codex.New(ctx, codex.Config{
+				Bin: cfg.Codex.Bin, CodexHome: home, Model: cfg.Ergo.Model,
+				Sandbox: cfg.Codex.Sandbox, Overrides: overrides, ClientVersion: version, Logger: log,
+				Environ: func() []string {
+					env := procexec.FilterEnv(os.Environ(), func(k string) bool {
+						return isSecretVar(k) || k == "CLAUDE_CODE_OAUTH_TOKEN" || k == "AWS_BEARER_TOKEN_BEDROCK" || k == "AWS_REGION" || k == "AWS_DEFAULT_REGION"
+					})
+					return append(env, "AWS_BEARER_TOKEN_BEDROCK="+token, "AWS_REGION="+cfg.Ergo.Region)
+				},
+			})
+			if err != nil {
+				closeAll()
+				return nil, nil, fmt.Errorf("ergo: %w", err)
+			}
+			chain.Providers = append(chain.Providers, &ergoProvider{backend: p})
 		case "codex":
 			p, err := codex.New(ctx, codex.Config{
 				Bin:           cfg.Codex.Bin,

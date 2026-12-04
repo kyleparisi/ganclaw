@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -34,6 +35,7 @@ type Config struct {
 	APISocket string `toml:"api_socket"`
 
 	Codex       Codex       `toml:"codex"`
+	Ergo        Ergo        `toml:"ergo"`
 	Claude      Claude      `toml:"claude"`
 	Antigravity Antigravity `toml:"antigravity"`
 	Transcribe  Transcribe  `toml:"transcribe"`
@@ -145,6 +147,12 @@ type Codex struct {
 	// WebSearch is codex's web_search mode: live (default), cached or
 	// disabled.
 	WebSearch string `toml:"web_search"`
+}
+
+// Ergo uses a separate Codex app-server and its own persistent session directory.
+type Ergo struct {
+	Region string `toml:"region"`
+	Model  string `toml:"model"`
 }
 
 type Antigravity struct {
@@ -331,6 +339,12 @@ func (c *Config) applyDefaults() {
 	if c.Codex.WebSearch == "" {
 		c.Codex.WebSearch = "live"
 	}
+	if c.Ergo.Region == "" {
+		c.Ergo.Region = "us-west-2"
+	}
+	if c.Ergo.Model == "" {
+		c.Ergo.Model = "us.amazon.ergo-1.0"
+	}
 	if c.Claude.AllowedTools == nil {
 		c.Claude.AllowedTools = []string{"WebSearch", "WebFetch"}
 	}
@@ -365,6 +379,14 @@ func (c *Config) Validate() error {
 	for _, p := range c.Providers {
 		if !validProvider(p) {
 			errs = append(errs, fmt.Errorf("providers: unknown provider %q", p))
+		}
+	}
+	if slices.Contains(c.Providers, "ergo") {
+		if !regexp.MustCompile(`^[a-z]{2}(?:-gov)?-[a-z]+-\d+$`).MatchString(c.Ergo.Region) {
+			errs = append(errs, errors.New("ergo: region must be an AWS region such as us-west-2"))
+		}
+		if c.Ergo.Model != "us.amazon.ergo-1.0" && c.Ergo.Model != "global.amazon.ergo-1.0" {
+			errs = append(errs, errors.New("ergo: model must be us.amazon.ergo-1.0 or global.amazon.ergo-1.0"))
 		}
 	}
 	if err := c.validateDriveProvider("app.drive: provider", c.App.Drive.Provider); err != nil {
@@ -591,7 +613,7 @@ func (t Telegram) Token(getenv func(string) string) (string, error) {
 }
 
 func validProvider(p string) bool {
-	return p == "codex" || p == "claude" || p == "antigravity"
+	return p == "codex" || p == "claude" || p == "antigravity" || p == "ergo"
 }
 
 func (c *Config) validateDriveProvider(field, p string) error {

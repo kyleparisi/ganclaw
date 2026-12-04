@@ -103,6 +103,9 @@ func (c *Chain) Run(ctx context.Context, sessions Sessions, req Request) (string
 			return p.Name(), res, nil
 		}
 		attempts = append(attempts, Attempt{Provider: p.Name(), Err: err})
+		if ctx.Err() == nil && errors.Is(err, ErrUnsupported) {
+			continue
+		}
 		if ctx.Err() != nil || !errors.Is(err, ErrUnavailable) {
 			break
 		}
