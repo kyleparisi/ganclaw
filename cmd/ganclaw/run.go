@@ -152,14 +152,16 @@ func cmdServe(ctx context.Context, args []string) (result error) {
 	}
 
 	r := router.New(ctx, router.Config{
-		Agents:      agents,
-		Store:       st,
-		Run:         chain.Run,
-		Warm:        chain.Warm,
-		Status:      chain.Status,
-		Transcribe:  transcriber,
-		TurnTimeout: cfg.TurnTimeout.Duration,
-		Logger:      log,
+		Agents:        agents,
+		Store:         st,
+		Run:           chain.Run,
+		Warm:          chain.Warm,
+		Status:        chain.Status,
+		Waterfall:     chain.Waterfall,
+		DefaultModels: map[string]string{"codex": cfg.Codex.Model, "claude": cfg.Claude.Model, "antigravity": cfg.Antigravity.Model, "ergo": cfg.Ergo.Model},
+		Transcribe:    transcriber,
+		TurnTimeout:   cfg.TurnTimeout.Duration,
+		Logger:        log,
 	})
 
 	wg.Add(1)

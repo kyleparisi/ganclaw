@@ -191,7 +191,7 @@ func isTrackedRun(m Message) bool {
 
 func isBuiltinCommand(cmd string) bool {
 	switch cmd {
-	case "new", "reset", "help", "start", "status":
+	case "new", "reset", "help", "start", "status", "waterfall":
 		return true
 	}
 	return false

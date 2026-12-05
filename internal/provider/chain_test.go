@@ -588,3 +588,30 @@ func TestChainWarm(t *testing.T) {
 		assert.True(t, ran)
 	})
 }
+
+func TestChainWaterfall(t *testing.T) {
+	subject := (&Chain{Providers: []Provider{&Funcs{ProviderName: "codex"}, &Funcs{ProviderName: "claude"}}})
+	t.Run("Cooldown changes priority until it expires", func(t *testing.T) {
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		subject.Now = func() time.Time { return now }
+		subject.setCooldown("codex", errors.New("unavailable"))
+		entries, err := subject.Waterfall(context.Background(), Request{})
+		require.NoError(t, err)
+		require.Len(t, entries, 2)
+		assert.Equal(t, "claude", entries[0].Provider)
+		assert.Equal(t, "codex", entries[1].Provider)
+		assert.Equal(t, now.Add(30*time.Second), entries[1].CoolingDownUntil)
+		pinned, err := subject.Waterfall(context.Background(), Request{Provider: "codex"})
+		require.NoError(t, err)
+		require.Len(t, pinned, 1)
+		assert.Equal(t, now.Add(30*time.Second), pinned[0].CoolingDownUntil)
+		preferred, err := subject.Waterfall(context.Background(), Request{PreferProvider: "claude"})
+		require.NoError(t, err)
+		assert.Equal(t, "claude", preferred[0].Provider)
+		now = now.Add(time.Minute)
+		entries, err = subject.Waterfall(context.Background(), Request{})
+		require.NoError(t, err)
+		assert.Equal(t, "codex", entries[0].Provider)
+		assert.True(t, entries[0].CoolingDownUntil.IsZero())
+	})
+}

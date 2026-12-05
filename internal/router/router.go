@@ -105,6 +105,7 @@ var Commands = []Command{
 	{Name: "reset", Description: "Clear the conversation (same as /new)"},
 	{Name: "stop", Description: "Stop the reply in progress"},
 	{Name: "status", Description: "Show model availability and limits"},
+	{Name: "waterfall", Description: "Show provider order and cooldowns"},
 	{Name: "help", Description: "List commands"},
 }
 
@@ -122,6 +123,10 @@ type Config struct {
 	// Status reports provider status for /status, typically
 	// (*provider.Chain).Status. Optional.
 	Status func(ctx context.Context) []provider.Status
+	// Waterfall reports the order for a request, typically (*provider.Chain).Waterfall.
+	Waterfall func(context.Context, provider.Request) ([]provider.WaterfallEntry, error)
+	// DefaultModels are configured provider defaults when an agent has no override.
+	DefaultModels map[string]string
 	// Now defaults to time.Now; used to format /status.
 	Now func() time.Time
 	// Transcribe turns an audio attachment into text. Optional; without
@@ -509,7 +514,7 @@ func (r *Router) process(m Message) {
 	if m.Fetch != nil {
 		cmd = "" // a caption on a file is a message, not a command
 	}
-	if cmd == "new" || cmd == "reset" || cmd == "help" || cmd == "start" || cmd == "status" {
+	if cmd == "new" || cmd == "reset" || cmd == "help" || cmd == "start" || cmd == "status" || cmd == "waterfall" {
 		if !consumeInbox() {
 			return
 		}
@@ -527,6 +532,56 @@ func (r *Router) process(m Message) {
 		return
 	case "help", "start":
 		reply(HelpText())
+		return
+	case "waterfall":
+		if r.cfg.Waterfall == nil {
+			reply("Waterfall status isn't available.")
+			return
+		}
+		a, ok := r.cfg.Agents[m.Agent]
+		if !ok {
+			reply("This bot isn't connected to an agent.")
+			return
+		}
+		entries, err := r.cfg.Waterfall(ctx, provider.Request{Provider: m.Provider, PreferProvider: m.PreferProvider})
+		if err != nil {
+			reply("Couldn't read waterfall: " + err.Error())
+			return
+		}
+		settings := a.Settings.WithOverrides(m.Settings)
+		var b strings.Builder
+		b.WriteString("Waterfall for the next request:\n")
+		for i, entry := range entries {
+			model := r.cfg.DefaultModels[entry.Provider]
+			switch entry.Provider {
+			case "codex":
+				if settings.CodexModel != "" {
+					model = settings.CodexModel
+				}
+			case "claude":
+				if settings.ClaudeModel != "" {
+					model = settings.ClaudeModel
+				}
+			case "antigravity":
+				if settings.AntigravityModel != "" {
+					model = settings.AntigravityModel
+				}
+			}
+			if model == "" {
+				model = "provider default"
+			}
+			fmt.Fprintf(&b, "%d. %s (%s)", i+1, entry.Provider, model)
+			if !entry.CoolingDownUntil.IsZero() {
+				fmt.Fprintf(&b, " — cooldown until %s", entry.CoolingDownUntil.UTC().Format("Jan 2 15:04:05 UTC"))
+			}
+			b.WriteString("\n")
+		}
+		if m.Provider != "" {
+			b.WriteString("Pinned requests try only the selected provider, even during cooldown.")
+		} else {
+			b.WriteString("Cooldowns can end early if a provider reports recovery; cooled providers are tried if others fail.")
+		}
+		reply(b.String())
 		return
 	case "status":
 		if r.cfg.Status == nil {

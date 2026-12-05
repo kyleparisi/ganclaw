@@ -188,6 +188,32 @@ func (c *Chain) selectOrder(ctx context.Context, log *slog.Logger, req Request) 
 	return append(ready, cooling...), len(ready), nil
 }
 
+// WaterfallEntry describes the order used for the next request.
+type WaterfallEntry struct {
+	Provider         string
+	CoolingDownUntil time.Time
+}
+
+// Waterfall reports the same priority and cooldown order used by Run. Like Run,
+// it checks live provider status and may clear a recovered provider's cooldown.
+func (c *Chain) Waterfall(ctx context.Context, req Request) ([]WaterfallEntry, error) {
+	order, ready, err := c.selectOrder(ctx, logx.OrDiscard(c.Logger), req)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]WaterfallEntry, 0, len(order))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, p := range order {
+		entry := WaterfallEntry{Provider: p.Name()}
+		if i >= ready || (req.Provider != "" && c.cooldown[p.Name()].After(c.now())) {
+			entry.CoolingDownUntil = c.cooldown[p.Name()]
+		}
+		out = append(out, entry)
+	}
+	return out, nil
+}
+
 // Status reports every provider's status, including chain cooldowns.
 // Providers that can't report get a Known=false entry.
 func (c *Chain) Status(ctx context.Context) []Status {

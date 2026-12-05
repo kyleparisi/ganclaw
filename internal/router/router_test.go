@@ -377,6 +377,21 @@ func TestRouterSubmit(t *testing.T) {
 		assert.Equal(t, "two", out.next(t))
 	})
 
+	t.Run("/waterfall reports order models and cooldown", func(t *testing.T) {
+		out := newReplies()
+		agents := testAgents()
+		a := agents["assistant"]
+		a.Settings.ClaudeModel = "agent-model"
+		agents["assistant"] = a
+		subject := newRouter(t, Config{Agents: agents, Store: store.NewTestStore(t), DefaultModels: map[string]string{"codex": "default-model"}, Waterfall: func(ctx context.Context, req provider.Request) ([]provider.WaterfallEntry, error) {
+			assert.Empty(t, req.Provider)
+			assert.Empty(t, req.PreferProvider)
+			return []provider.WaterfallEntry{{Provider: "claude"}, {Provider: "codex", CoolingDownUntil: time.Date(2026, 9, 30, 6, 0, 0, 0, time.UTC)}}, nil
+		}})
+		subject.Submit(out.msg("chat", "/waterfall"))
+		assert.Equal(t, "Waterfall for the next request:\n1. claude (agent-model)\n2. codex (default-model) — cooldown until Sep 30 06:00:00 UTC\nCooldowns can end early if a provider reports recovery; cooled providers are tried if others fail.", out.next(t))
+	})
+
 	t.Run("/status replies with provider status", func(t *testing.T) {
 		out := newReplies()
 		now := time.Date(2026, 9, 30, 4, 0, 0, 0, time.UTC)

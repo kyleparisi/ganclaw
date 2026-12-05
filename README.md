@@ -27,7 +27,7 @@ every agent. Idle, it uses about 20 MB.
   runs and a hands-free drive mode. Phones pair with a one-time code.
   A native macOS app (the `GanclawMac` target) shares its model and
   networking, with a sidebar-and-thread window.
-- **Commands:** `/new` (or `/reset`) to clear the conversation, `/stop`, `/status`, `/help`, shown in Telegram's
+- **Commands:** `/new` (or `/reset`) to clear the conversation, `/stop`, `/status`, `/waterfall` (provider order and cooldowns), `/help`, shown in Telegram's
   command menu.
 - **Conversations** persist per chat (the CLIs keep the history; ganclaw maps
   chats to their session IDs). Messages in a chat run one at a time.
