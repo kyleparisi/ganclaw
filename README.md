@@ -36,9 +36,12 @@ every agent. Idle, it uses about 20 MB.
   can message people (`send_message`), ask another agent (`ask_agent`), run a
   read-only cross-model code review on a pinned provider (`cross_review`), hand
   work to one (`hand_off`), see who's available (`list_agents`), read recent
-  app messages (`last_message`), and schedule persisted one-shot checkbacks
+  app messages (`last_message`), schedule persisted one-shot checkbacks
   (`schedule_followup`, `list_followups`, `cancel_followup`) when waiting on
-  CI, builds, or external work.
+  CI, builds, or external work, and—when agents are nested under a manager
+  agent with `parent = "<manager>"` (max depth 1)—manage direct reports
+  conversationally (`team_status`, `send_to_report`, `mark_report_read`,
+  `set_report_ignored`).
 - **A local API and CLI** for schedulers and scripts (cron, systemd timers,
   [Dagu](https://github.com/dagu-org/dagu), …): send a message or run an agent,
   optionally delivering its reply to a chat. Idempotency keys make retries

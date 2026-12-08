@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kyleparisi/ganclaw/internal/provider"
+	"github.com/kyleparisi/ganclaw/internal/router"
 	"github.com/kyleparisi/ganclaw/internal/store"
 )
 
@@ -95,8 +96,11 @@ type AgentsResponse struct {
 }
 
 type AgentInfo struct {
-	Name string `json:"name"`
-	Bot  string `json:"bot,omitempty"` // bot that delivers this agent's replies
+	Name    string   `json:"name"`
+	Bot     string   `json:"bot,omitempty"` // bot that delivers this agent's replies
+	Parent  string   `json:"parent,omitempty"`
+	Reports []string `json:"reports,omitempty"`
+	Ignored bool     `json:"ignored,omitempty"`
 }
 
 // HealthResponse is GET /v1/health: everything a monitor needs.
@@ -259,4 +263,62 @@ type FollowupRequest struct {
 
 type FollowupsResponse struct {
 	Followups []store.Followup `json:"followups"`
+}
+
+// TeamStatusResponse is GET /v1/team/status: a zero-LLM snapshot of direct
+// reports' unread queues, active runs, pending approvals, and open items.
+type TeamStatusResponse struct {
+	Parent         string         `json:"parent,omitempty"`
+	Reports        []ReportStatus `json:"reports"`
+	IgnoredReports []string       `json:"ignored_reports,omitempty"`
+}
+
+type ReportStatus struct {
+	Agent          string             `json:"agent"`
+	Parent         string             `json:"parent"`
+	Ignored        bool               `json:"ignored,omitempty"`
+	Working        bool               `json:"working"`
+	StateDetail    string             `json:"state_detail,omitempty"`
+	ActiveRuns     []router.ActiveRun `json:"active_runs,omitempty"`
+	LastReadID     int64              `json:"last_read_id"`
+	UnreadCount    int                `json:"unread_count"`
+	NeedsYou       bool               `json:"needs_you,omitempty"`
+	PendingActions []string           `json:"pending_actions,omitempty"`
+	LastMessage    *store.AppMessage  `json:"last_message,omitempty"`
+	UnreadMessages []store.AppMessage `json:"unread_messages,omitempty"`
+	OpenItems      []store.OpenItem   `json:"open_items,omitempty"`
+	Truncated      bool               `json:"truncated,omitempty"`
+}
+
+// SendReportRequest dispatches a directive from a parent/COO agent into a
+// direct report's main app conversation.
+type SendReportRequest struct {
+	Prompt       string `json:"prompt"`
+	From         string `json:"from,omitempty"`
+	ReplyTo      int64  `json:"reply_to,omitempty"`
+	NotifyParent *bool  `json:"notify_parent,omitempty"`
+}
+
+type SendReportResponse struct {
+	OK            bool   `json:"ok"`
+	Agent         string `json:"agent"`
+	Parent        string `json:"parent"`
+	MessageID     int64  `json:"message_id"`
+	Queued        bool   `json:"queued"`
+	ReportIgnored bool   `json:"report_ignored,omitempty"`
+}
+
+type MarkReportReadRequest struct {
+	ThroughMessageID int64 `json:"through_message_id"`
+}
+
+type SetReportIgnoredRequest struct {
+	Ignored bool `json:"ignored"`
+}
+
+type ReportIgnoredResponse struct {
+	OK      bool   `json:"ok"`
+	Agent   string `json:"agent"`
+	Parent  string `json:"parent"`
+	Ignored bool   `json:"ignored"`
 }

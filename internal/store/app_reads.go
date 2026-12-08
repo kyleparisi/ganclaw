@@ -77,3 +77,35 @@ func (s *Store) MarkAppRead(ctx context.Context, thread string, id int64) error 
 	}
 	return tx.Commit()
 }
+
+// UnreadAppMessages returns up to limit newest unread finalized, non-quiet
+// incoming conversation messages in thread, ordered oldest first.
+func (s *Store) UnreadAppMessages(ctx context.Context, thread string, limit int) ([]AppMessage, error) {
+	if limit <= 0 {
+		limit = 10
+	} else if limit > MaxRecentAppMessages {
+		limit = MaxRecentAppMessages
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+msgCols+` FROM app_messages
+		WHERE thread = ?
+		  AND id > COALESCE((SELECT message_id FROM app_reads WHERE thread = ?), 0)
+		  AND `+conversation+`
+		  AND role != 'user'
+		  AND status != '`+StatusStreaming+`'
+		  AND quiet = 0
+		ORDER BY id DESC LIMIT ?`, thread, thread, limit)
+	if err != nil {
+		return nil, err
+	}
+	msgs, err := scanMessages(rows)
+	if err != nil {
+		return nil, err
+	}
+	if msgs == nil {
+		return []AppMessage{}, nil
+	}
+	for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
+		msgs[i], msgs[j] = msgs[j], msgs[i]
+	}
+	return msgs, nil
+}

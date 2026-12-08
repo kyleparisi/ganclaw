@@ -31,6 +31,7 @@ type Gateway struct {
 	// it ends.
 	Ctx    context.Context
 	Router *router.Router
+	Store  *store.Store
 	Agents map[string]agent.Agent
 	Bots   map[string]*telegram.Bot
 	// App is the native-app channel, nil when it is off.
@@ -96,17 +97,28 @@ func probe(ctx context.Context, httpc *http.Client, p Probe) api.ProbeResult {
 	return r
 }
 
-// ListAgents describes the agents (with their bots) and contacts.
+// ListAgents describes the agents (with their bots and parent/report links) and contacts.
 func (g *Gateway) ListAgents(contacts []string) func(context.Context) api.AgentsResponse {
-	return func(context.Context) api.AgentsResponse {
+	return func(ctx context.Context) api.AgentsResponse {
 		names := make([]string, 0, len(g.Agents))
 		for n := range g.Agents {
 			names = append(names, n)
 		}
 		sort.Strings(names)
+		var ignored map[string]bool
+		if st := g.store(); st != nil {
+			ignored, _ = st.ParentIgnoredAgents(ctx)
+		}
 		resp := api.AgentsResponse{Contacts: append([]string{}, contacts...)}
 		for _, n := range names {
-			resp.Agents = append(resp.Agents, api.AgentInfo{Name: n, Bot: g.AgentBot(n)})
+			a := g.Agents[n]
+			resp.Agents = append(resp.Agents, api.AgentInfo{
+				Name:    n,
+				Bot:     g.AgentBot(n),
+				Parent:  a.Parent,
+				Reports: g.directReports(n),
+				Ignored: ignored[n],
+			})
 		}
 		return resp
 	}

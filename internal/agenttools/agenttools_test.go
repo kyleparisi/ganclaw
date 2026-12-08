@@ -50,7 +50,7 @@ func TestTools(t *testing.T) {
 		for _, tl := range res.Tools {
 			names = append(names, tl.Name)
 		}
-		assert.ElementsMatch(t, []string{"list_agents", "send_message", "ask_agent", "cross_review", "hand_off", "task_status", "last_message", "list_open_items", "save_open_item", "schedule_followup", "list_followups", "cancel_followup"}, names)
+		assert.ElementsMatch(t, []string{"list_agents", "send_message", "ask_agent", "cross_review", "hand_off", "task_status", "last_message", "list_open_items", "save_open_item", "schedule_followup", "list_followups", "cancel_followup", "team_status", "send_to_report", "mark_report_read", "set_report_ignored"}, names)
 	})
 
 	t.Run("send_message sends through the API", func(t *testing.T) {
@@ -452,5 +452,108 @@ func TestFollowupTools(t *testing.T) {
 		assert.True(t, isErr1)
 		assert.True(t, isErr2)
 		assert.True(t, isErr3)
+	})
+}
+
+func TestTeamTools(t *testing.T) {
+	subject := connect
+
+	t.Run("Reads team status, dispatches to report, marks read, and toggles ignored", func(t *testing.T) {
+		var gotSend api.SendReportRequest
+		var gotReadID int64
+		var gotIgnored bool
+		cs := subject(t, Deps{
+			TeamStatus: func(ctx context.Context, parent, agent string, includeIgnored bool, limit int) (api.TeamStatusResponse, error) {
+				assert.Equal(t, "coo", parent)
+				assert.Equal(t, "", agent)
+				assert.False(t, includeIgnored)
+				assert.Equal(t, 10, limit)
+				return api.TeamStatusResponse{
+					Parent:         "coo",
+					Reports:        []api.ReportStatus{{Agent: "sales", Parent: "coo", UnreadCount: 2, LastReadID: 5}},
+					IgnoredReports: []string{"alerts"},
+				}, nil
+			},
+			SendToReport: func(ctx context.Context, agent string, req api.SendReportRequest) (api.SendReportResponse, error) {
+				assert.Equal(t, "sales", agent)
+				gotSend = req
+				return api.SendReportResponse{OK: true, Agent: "sales", Parent: "coo", MessageID: 12, Queued: true}, nil
+			},
+			MarkReportRead: func(ctx context.Context, agent string, throughMessageID int64) (store.AppReadState, error) {
+				assert.Equal(t, "sales", agent)
+				gotReadID = throughMessageID
+				return store.AppReadState{LastReadID: throughMessageID, UnreadCount: 0}, nil
+			},
+			SetReportIgnored: func(ctx context.Context, agent string, ignored bool) (api.ReportIgnoredResponse, error) {
+				assert.Equal(t, "alerts", agent)
+				gotIgnored = ignored
+				return api.ReportIgnoredResponse{OK: true, Agent: "alerts", Parent: "coo", Ignored: ignored}, nil
+			},
+		})
+
+		status, isErr := call(t, cs, "team_status", map[string]any{"parent": "coo"})
+		assert.False(t, isErr)
+		assert.Len(t, status["reports"], 1)
+		assert.Equal(t, []any{"alerts"}, status["ignored_reports"])
+
+		sent, isErr := call(t, cs, "send_to_report", map[string]any{
+			"agent":    "sales",
+			"prompt":   "Hold off until tonight.",
+			"from":     "coo",
+			"reply_to": 9,
+		})
+		assert.False(t, isErr)
+		assert.Equal(t, true, sent["queued"])
+		assert.Equal(t, float64(12), sent["message_id"])
+		assert.Equal(t, "Hold off until tonight.", gotSend.Prompt)
+		assert.Equal(t, "coo", gotSend.From)
+		assert.Equal(t, int64(9), gotSend.ReplyTo)
+
+		read, isErr := call(t, cs, "mark_report_read", map[string]any{"agent": "sales", "through_message_id": 11})
+		assert.False(t, isErr)
+		assert.Equal(t, int64(11), gotReadID)
+		assert.Equal(t, float64(0), read["unread_count"])
+
+		ignored, isErr := call(t, cs, "set_report_ignored", map[string]any{"agent": "alerts", "ignored": true})
+		assert.False(t, isErr)
+		assert.True(t, gotIgnored)
+		assert.Equal(t, true, ignored["ignored"])
+	})
+
+	t.Run("Validates arguments before calling the gateway", func(t *testing.T) {
+		cs := subject(t, Deps{
+			TeamStatus: func(context.Context, string, string, bool, int) (api.TeamStatusResponse, error) {
+				t.Fatal("invalid team_status must not reach gateway")
+				return api.TeamStatusResponse{}, nil
+			},
+			SendToReport: func(context.Context, string, api.SendReportRequest) (api.SendReportResponse, error) {
+				t.Fatal("invalid send_to_report must not reach gateway")
+				return api.SendReportResponse{}, nil
+			},
+			MarkReportRead: func(context.Context, string, int64) (store.AppReadState, error) {
+				t.Fatal("invalid mark_report_read must not reach gateway")
+				return store.AppReadState{}, nil
+			},
+			SetReportIgnored: func(context.Context, string, bool) (api.ReportIgnoredResponse, error) {
+				t.Fatal("invalid set_report_ignored must not reach gateway")
+				return api.ReportIgnoredResponse{}, nil
+			},
+		})
+
+		_, err1 := call(t, cs, "team_status", map[string]any{"limit": 0})
+		_, err2 := call(t, cs, "team_status", map[string]any{"agent": "app:sales"})
+		_, err3 := call(t, cs, "send_to_report", map[string]any{"agent": "sales", "prompt": "   "})
+		_, err3b := call(t, cs, "send_to_report", map[string]any{"agent": "app:sales", "prompt": "hi"})
+		_, err4 := call(t, cs, "mark_report_read", map[string]any{"agent": "sales", "through_message_id": 0})
+		_, err4b := call(t, cs, "mark_report_read", map[string]any{"agent": "app:sales", "through_message_id": 5})
+		_, err5 := call(t, cs, "set_report_ignored", map[string]any{"agent": "app:alerts", "ignored": true})
+
+		assert.True(t, err1)
+		assert.True(t, err2)
+		assert.True(t, err3)
+		assert.True(t, err3b)
+		assert.True(t, err4)
+		assert.True(t, err4b)
+		assert.True(t, err5)
 	})
 }

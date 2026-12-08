@@ -86,6 +86,31 @@ func TestToolsAppendix(t *testing.T) {
 	t.Run("Nothing to describe", func(t *testing.T) {
 		assert.Empty(t, subject(&config.Config{DisableAgentTools: true, MCPServers: []config.MCPServer{{Name: "quiet"}}}))
 	})
+
+	t.Run("Mentions direct-report tools when a parent tree is configured", func(t *testing.T) {
+		got := subject(&config.Config{Agents: []config.Agent{
+			{Name: "coo", Workspace: "/srv/coo"},
+			{Name: "sales", Workspace: "/srv/sales", Parent: "coo"},
+		}})
+		assert.Contains(t, got, "team_status, send_to_report, mark_report_read, set_report_ignored")
+	})
+}
+
+func TestCOOAppendix(t *testing.T) {
+	subject := cooAppendix
+
+	t.Run("Empty for agents without direct reports", func(t *testing.T) {
+		assert.Empty(t, subject("support", nil))
+	})
+
+	t.Run("Describes sorted direct reports and conversational COO tools", func(t *testing.T) {
+		got := subject("coo", []string{"support", "sales", "alerts"})
+		assert.Contains(t, got, "alerts, sales, support")
+		assert.Contains(t, got, `team_status(parent="coo")`)
+		assert.Contains(t, got, "send_to_report")
+		assert.Contains(t, got, "mark_report_read")
+		assert.Contains(t, got, "set_report_ignored")
+	})
 }
 
 func TestMCPServers(t *testing.T) {

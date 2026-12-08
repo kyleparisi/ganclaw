@@ -32,6 +32,10 @@ func cmdMCP(ctx context.Context, args []string) error {
 		ScheduleFollowup: c.ScheduleFollowup,
 		Followups:        c.Followups,
 		CancelFollowup:   c.CancelFollowup,
+		TeamStatus:       c.TeamStatus,
+		SendToReport:     c.SendToReport,
+		MarkReportRead:   c.MarkReportRead,
+		SetReportIgnored: c.SetReportIgnored,
 	}, version)
 	return s.Run(ctx, &mcp.StdioTransport{})
 }

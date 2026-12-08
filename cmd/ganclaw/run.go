@@ -130,12 +130,25 @@ func cmdServe(ctx context.Context, args []string) (result error) {
 	if machines := machinesAppendix(cfg); machines != "" {
 		appendix += "\n\n" + machines
 	}
+	reportsByParent := map[string][]string{}
+	for _, a := range cfg.Agents {
+		if a.Parent != "" {
+			reportsByParent[a.Parent] = append(reportsByParent[a.Parent], a.Name)
+		}
+	}
 	agents := map[string]agent.Agent{}
 	for _, a := range cfg.Agents {
 		if fi, err := os.Stat(a.Workspace); err != nil || !fi.IsDir() {
 			return fmt.Errorf("agent %q: workspace %s is not a directory", a.Name, a.Workspace)
 		}
-		agents[a.Name] = buildAgent(a, cfg.App.Drive, appendix)
+		agentAppendix := appendix
+		if coo := cooAppendix(a.Name, reportsByParent[a.Name]); coo != "" {
+			if agentAppendix != "" {
+				agentAppendix += "\n\n"
+			}
+			agentAppendix += coo
+		}
+		agents[a.Name] = buildAgent(a, cfg.App.Drive, agentAppendix)
 	}
 
 	var transcriber func(context.Context, string) (string, error)
@@ -227,7 +240,11 @@ func cmdServe(ctx context.Context, args []string) (result error) {
 		return err
 	}
 
-	gw := &gateway.Gateway{Ctx: ctx, Router: r, Agents: agents, Bots: bots, App: app, HasProvider: chain.Has, Logger: log}
+	gw := &gateway.Gateway{Ctx: ctx, Router: r, Store: st, Agents: agents, Bots: bots, App: app, HasProvider: chain.Has, Logger: log}
+	if app != nil {
+		app.TeamPulse = gw.TeamPulse
+		app.OnParentReply = gw.NotifyParentOfReportReply
+	}
 	sched := followup.New(followup.Config{
 		Store:    st,
 		Validate: gw.CheckFollowupTarget,
@@ -265,10 +282,14 @@ func cmdServe(ctx context.Context, args []string) (result error) {
 				Quiet:   req.Quiet == nil || *req.Quiet,
 			}, delay)
 		},
-		Followups:      st.ListFollowups,
-		CancelFollowup: st.CancelFollowup,
-		Store:          st,
-		Logger:         log,
+		Followups:        st.ListFollowups,
+		CancelFollowup:   st.CancelFollowup,
+		TeamStatus:       gw.TeamStatus,
+		SendToReport:     gw.SendToReport,
+		MarkReportRead:   gw.MarkReportRead,
+		SetReportIgnored: gw.SetReportIgnored,
+		Store:            st,
+		Logger:           log,
 	}
 	if app != nil {
 		apiSrv.Pair = func(_ context.Context, name string) (api.PairResponse, error) {
@@ -436,6 +457,7 @@ func buildAgent(a config.Agent, drive config.DriveMode, appendix string) agent.A
 	return agent.Agent{
 		Name:             a.Name,
 		Workspace:        a.Workspace,
+		Parent:           a.Parent,
 		InstructionFiles: a.InstructionFiles,
 		Appendix:         appendix,
 		Settings: provider.Settings{

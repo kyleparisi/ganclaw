@@ -198,3 +198,44 @@ func (c *Client) CancelFollowup(ctx context.Context, id string) (store.Followup,
 	err := c.do(ctx, http.MethodDelete, "/v1/followups/"+url.PathEscape(id), nil, &out)
 	return out, err
 }
+
+func (c *Client) TeamStatus(ctx context.Context, parent, agent string, includeIgnored bool, limit int) (TeamStatusResponse, error) {
+	var out TeamStatusResponse
+	q := url.Values{}
+	if parent != "" {
+		q.Set("parent", parent)
+	}
+	if agent != "" {
+		q.Set("agent", agent)
+	}
+	if includeIgnored {
+		q.Set("include_ignored", "true")
+	}
+	if limit != 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	path := "/v1/team/status"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	err := c.do(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+func (c *Client) SendToReport(ctx context.Context, agent string, req SendReportRequest) (SendReportResponse, error) {
+	var out SendReportResponse
+	err := c.do(ctx, http.MethodPost, "/v1/reports/"+url.PathEscape(agent)+"/send", req, &out)
+	return out, err
+}
+
+func (c *Client) MarkReportRead(ctx context.Context, agent string, throughMessageID int64) (store.AppReadState, error) {
+	var out store.AppReadState
+	err := c.do(ctx, http.MethodPut, "/v1/reports/"+url.PathEscape(agent)+"/read", MarkReportReadRequest{ThroughMessageID: throughMessageID}, &out)
+	return out, err
+}
+
+func (c *Client) SetReportIgnored(ctx context.Context, agent string, ignored bool) (ReportIgnoredResponse, error) {
+	var out ReportIgnoredResponse
+	err := c.do(ctx, http.MethodPut, "/v1/reports/"+url.PathEscape(agent)+"/ignored", SetReportIgnoredRequest{Ignored: ignored}, &out)
+	return out, err
+}

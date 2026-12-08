@@ -7,15 +7,26 @@ import (
 
 // AppInboxEntry is a user message waiting to be handed to an agent.
 type AppInboxEntry struct {
-	ID        int64
-	Thread    string
-	Prompt    string
-	FileIDs   []string
-	DriveMode bool
+	ID           int64
+	Thread       string
+	Prompt       string
+	FileIDs      []string
+	DriveMode    bool
+	NotifyParent string
 }
 
 // AddAppInboxMessage records the visible message and its pending input atomically.
 func (s *Store) AddAppInboxMessage(ctx context.Context, m AppMessage, prompt string, fileIDs []string, driveMode bool) (AppMessage, error) {
+	return s.addAppInbox(ctx, m, prompt, fileIDs, driveMode, "")
+}
+
+// AddAppInboxParentMessage records a parent-dispatched directive and its
+// optional parent callback target atomically so callbacks survive restarts.
+func (s *Store) AddAppInboxParentMessage(ctx context.Context, m AppMessage, prompt, notifyParent string) (AppMessage, error) {
+	return s.addAppInbox(ctx, m, prompt, nil, false, notifyParent)
+}
+
+func (s *Store) addAppInbox(ctx context.Context, m AppMessage, prompt string, fileIDs []string, driveMode bool, notifyParent string) (AppMessage, error) {
 	files, actions, err := encodeLists(m)
 	if err != nil {
 		return m, err
@@ -45,7 +56,7 @@ func (s *Store) AddAppInboxMessage(ctx context.Context, m AppMessage, prompt str
 	if driveMode {
 		drive = 1
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO app_inbox (message_id, thread, prompt, file_ids, drive_mode) VALUES (?, ?, ?, ?, ?)`, id, m.Thread, prompt, string(ids), drive); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO app_inbox (message_id, thread, prompt, file_ids, drive_mode, notify_parent) VALUES (?, ?, ?, ?, ?, ?)`, id, m.Thread, prompt, string(ids), drive, notifyParent); err != nil {
 		return m, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -55,7 +66,7 @@ func (s *Store) AddAppInboxMessage(ctx context.Context, m AppMessage, prompt str
 }
 
 func (s *Store) AppInbox(ctx context.Context) ([]AppInboxEntry, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT message_id, thread, prompt, file_ids, drive_mode FROM app_inbox ORDER BY message_id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT message_id, thread, prompt, file_ids, drive_mode, notify_parent FROM app_inbox ORDER BY message_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +76,7 @@ func (s *Store) AppInbox(ctx context.Context) ([]AppInboxEntry, error) {
 		var e AppInboxEntry
 		var ids string
 		var drive int
-		if err := rows.Scan(&e.ID, &e.Thread, &e.Prompt, &ids, &drive); err != nil {
+		if err := rows.Scan(&e.ID, &e.Thread, &e.Prompt, &ids, &drive, &e.NotifyParent); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(ids), &e.FileIDs); err != nil {

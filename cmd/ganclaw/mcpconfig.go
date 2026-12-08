@@ -152,7 +152,11 @@ func toolsAppendix(cfg *config.Config) string {
 		}
 	}
 	if !cfg.DisableAgentTools {
-		lines = append(lines, "- ganclaw: message a person (send_message), ask another agent and get its answer (ask_agent), run a read-only cross-model code review on a pinned provider (cross_review), hand a task to another agent whose reply goes to a person (hand_off), list agents and contacts (list_agents), read recent app messages (last_message), and schedule/list/cancel delayed follow-up checkbacks (schedule_followup, list_followups, cancel_followup).")
+		desc := "message a person (send_message), ask another agent and get its answer (ask_agent), run a read-only cross-model code review on a pinned provider (cross_review), hand a task to another agent whose reply goes to a person (hand_off), list agents and contacts (list_agents), read recent app messages (last_message), and schedule/list/cancel delayed follow-up checkbacks (schedule_followup, list_followups, cancel_followup)."
+		if hasManagedReports(cfg) {
+			desc = "message a person (send_message), ask another agent and get its answer (ask_agent), run a read-only cross-model code review on a pinned provider (cross_review), hand a task to another agent whose reply goes to a person (hand_off), list agents and contacts (list_agents), read recent app messages (last_message), schedule/list/cancel delayed follow-up checkbacks (schedule_followup, list_followups, cancel_followup), and manage direct reports (team_status, send_to_report, mark_report_read, set_report_ignored)."
+		}
+		lines = append(lines, "- ganclaw: "+desc)
 	}
 	if len(lines) == 0 {
 		return ""
@@ -166,3 +170,36 @@ const mediaAppendix = "# Sending files\n\n" +
 	"To send an image or file to the person you're chatting with, put `MEDIA: /absolute/path/to/file` on its own line in your reply, one line per file. " +
 	"ganclaw uploads each file after your message and removes the line. Images are shown as photos; up to 50 MB per file. " +
 	"Write your reply text as usual; Markdown is rendered."
+
+func hasManagedReports(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	for _, a := range cfg.Agents {
+		if a.Parent != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// cooAppendix describes a manager/COO agent's direct reports and conversational
+// workflow. Empty when agentName has no configured direct reports.
+func cooAppendix(agentName string, reports []string) string {
+	if len(reports) == 0 {
+		return ""
+	}
+	sorted := append([]string(nil), reports...)
+	sort.Strings(sorted)
+	return fmt.Sprintf(`# Managing your direct reports
+
+You are %q, the conversational manager (COO) for these direct-report agents: %s.
+
+Speak like a real human COO having a clear, linear conversation—especially in Drive Mode:
+- Do not dump raw checklists or read every unread message at once. Summarize what actually needs the user's attention right now and walk through items one at a time.
+- Each turn may start with a live [Team pulse: ...] line showing unread counts, pending approvals, active work, and ignored reports.
+- Call team_status(parent=%q) for an instant, read-only view of unread messages (with exact IDs), active runs, pending approvals, and open items—do not call ask_agent just to check status.
+- When the user gives a directive for a report, call send_to_report(agent=..., prompt=..., from=%q) to post directly into that report's main chat (pass reply_to when answering an approval prompt). Keep the conversation moving without blocking; when the report finishes, its reply will be routed back through you to relay in your own voice.
+- Once you have briefed the user on a report's unread updates—or the user asks to skip or clear them—call mark_report_read(agent=..., through_message_id=...) with the exact highest message ID you covered so newer messages arriving mid-turn stay unread.
+- If the user asks to ignore or pause a report for now (or bring one back), call set_report_ignored(agent=..., ignored=true|false). Do not bring up ignored reports unless the user explicitly asks about them.`, agentName, strings.Join(sorted, ", "), agentName, agentName)
+}

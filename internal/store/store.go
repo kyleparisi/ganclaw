@@ -53,6 +53,11 @@ CREATE TABLE IF NOT EXISTS offsets (
 	value      INTEGER NOT NULL,
 	updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
+CREATE TABLE IF NOT EXISTS agent_prefs (
+	agent          TEXT PRIMARY KEY,
+	parent_ignored INTEGER NOT NULL DEFAULT 0,
+	updated_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
 `
 
 // Open opens (creating if needed) the database at path.

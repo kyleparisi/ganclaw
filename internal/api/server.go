@@ -54,6 +54,11 @@ type Server struct {
 	ScheduleFollowup func(ctx context.Context, req FollowupRequest, t Target) (store.Followup, error)
 	Followups        func(ctx context.Context, agent string, all bool) ([]store.Followup, error)
 	CancelFollowup   func(ctx context.Context, id string) (store.Followup, error)
+	// Managed team / COO routes. Optional; without them team routes report unavailable.
+	TeamStatus       func(ctx context.Context, parent, agent string, includeIgnored bool, limit int) (TeamStatusResponse, error)
+	SendToReport     func(ctx context.Context, agent string, req SendReportRequest) (SendReportResponse, error)
+	MarkReportRead   func(ctx context.Context, agent string, throughMessageID int64) (store.AppReadState, error)
+	SetReportIgnored func(ctx context.Context, agent string, ignored bool) (ReportIgnoredResponse, error)
 	// Store holds idempotency keys. Optional; without it keys are ignored.
 	Store  *store.Store
 	Logger *slog.Logger
@@ -78,6 +83,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/followups", s.handleListFollowups)
 	mux.HandleFunc("DELETE /v1/followups/{id}", s.handleCancelFollowup)
 	mux.HandleFunc("GET /v1/agents", s.handleAgents)
+	mux.HandleFunc("GET /v1/team/status", s.handleTeamStatus)
+	mux.HandleFunc("POST /v1/reports/{agent}/send", s.handleSendToReport)
+	mux.HandleFunc("PUT /v1/reports/{agent}/read", s.handleMarkReportRead)
+	mux.HandleFunc("PUT /v1/reports/{agent}/ignored", s.handleSetReportIgnored)
 	mux.HandleFunc("GET /v1/health", s.handleHealth)
 	mux.HandleFunc("POST /v1/app/pair", s.handlePair)
 	mux.HandleFunc("GET /v1/app/devices", s.handleDevices)
@@ -561,4 +570,129 @@ func mapFollowupErr(err error) error {
 	default:
 		return err
 	}
+}
+
+func (s *Server) handleTeamStatus(w http.ResponseWriter, r *http.Request) {
+	if s.TeamStatus == nil {
+		writeErr(w, Errorf(CodeUnavailable, "team status unavailable"))
+		return
+	}
+	parent := strings.TrimSpace(r.URL.Query().Get("parent"))
+	agent := strings.TrimSpace(r.URL.Query().Get("agent"))
+	if strings.Contains(parent, ":") || strings.Contains(agent, ":") {
+		writeErr(w, Errorf(CodeBadRequest, "parent and agent must be bare agent names"))
+		return
+	}
+	includeIgnored := r.URL.Query().Get("include_ignored") == "true"
+	limit := 10
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > store.MaxRecentAppMessages {
+			writeErr(w, Errorf(CodeBadRequest, "limit must be an integer between 1 and %d", store.MaxRecentAppMessages))
+			return
+		}
+		limit = n
+	}
+	respond(w, func() (any, error) {
+		resp, err := s.TeamStatus(r.Context(), parent, agent, includeIgnored, limit)
+		if err != nil {
+			return nil, err
+		}
+		if resp.Reports == nil {
+			resp.Reports = []ReportStatus{}
+		}
+		for i := range resp.Reports {
+			if len(resp.Reports[i].UnreadMessages) > 0 {
+				bounded, trunc := boundMessages(resp.Reports[i].UnreadMessages, maxMessageTextBytes, maxMessagesTotalBytes)
+				resp.Reports[i].UnreadMessages = bounded
+				if trunc {
+					resp.Reports[i].Truncated = true
+				}
+			}
+			if resp.Reports[i].LastMessage != nil && len(resp.Reports[i].LastMessage.Text) > maxMessageTextBytes {
+				cp := *resp.Reports[i].LastMessage
+				cp.Text = truncateUTF8Bytes(cp.Text, maxMessageTextBytes) + "\n… [truncated]"
+				resp.Reports[i].LastMessage = &cp
+				resp.Reports[i].Truncated = true
+			}
+		}
+		return resp, nil
+	})
+}
+
+func (s *Server) handleSendToReport(w http.ResponseWriter, r *http.Request) {
+	if s.SendToReport == nil {
+		writeErr(w, Errorf(CodeUnavailable, "report messaging unavailable"))
+		return
+	}
+	agent := strings.TrimSpace(r.PathValue("agent"))
+	if agent == "" || strings.Contains(agent, ":") {
+		writeErr(w, Errorf(CodeBadRequest, "agent must be a bare agent name"))
+		return
+	}
+	var req SendReportRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	req.Prompt = strings.TrimSpace(req.Prompt)
+	req.From = strings.TrimSpace(req.From)
+	if req.Prompt == "" {
+		writeErr(w, Errorf(CodeBadRequest, "prompt is required"))
+		return
+	}
+	respond(w, func() (any, error) {
+		resp, err := s.SendToReport(r.Context(), agent, req)
+		if err != nil {
+			return nil, err
+		}
+		logx.OrDiscard(s.Logger).Info("api send_to_report", "agent", resp.Agent, "parent", resp.Parent, "message_id", resp.MessageID)
+		return resp, nil
+	})
+}
+
+func (s *Server) handleMarkReportRead(w http.ResponseWriter, r *http.Request) {
+	if s.MarkReportRead == nil {
+		writeErr(w, Errorf(CodeUnavailable, "report read tracking unavailable"))
+		return
+	}
+	agent := strings.TrimSpace(r.PathValue("agent"))
+	if agent == "" || strings.Contains(agent, ":") {
+		writeErr(w, Errorf(CodeBadRequest, "agent must be a bare agent name"))
+		return
+	}
+	var req MarkReportReadRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	if req.ThroughMessageID <= 0 {
+		writeErr(w, Errorf(CodeBadRequest, "through_message_id must be a positive message ID"))
+		return
+	}
+	respond(w, func() (any, error) {
+		return s.MarkReportRead(r.Context(), agent, req.ThroughMessageID)
+	})
+}
+
+func (s *Server) handleSetReportIgnored(w http.ResponseWriter, r *http.Request) {
+	if s.SetReportIgnored == nil {
+		writeErr(w, Errorf(CodeUnavailable, "report preferences unavailable"))
+		return
+	}
+	agent := strings.TrimSpace(r.PathValue("agent"))
+	if agent == "" || strings.Contains(agent, ":") {
+		writeErr(w, Errorf(CodeBadRequest, "agent must be a bare agent name"))
+		return
+	}
+	var req SetReportIgnoredRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	respond(w, func() (any, error) {
+		resp, err := s.SetReportIgnored(r.Context(), agent, req.Ignored)
+		if err != nil {
+			return nil, err
+		}
+		logx.OrDiscard(s.Logger).Info("api set_report_ignored", "agent", resp.Agent, "parent", resp.Parent, "ignored", resp.Ignored)
+		return resp, nil
+	})
 }

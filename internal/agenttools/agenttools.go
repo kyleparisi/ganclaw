@@ -26,6 +26,10 @@ type Deps struct {
 	ScheduleFollowup func(context.Context, api.FollowupRequest) (store.Followup, error)
 	Followups        func(context.Context, string, bool) ([]store.Followup, error)
 	CancelFollowup   func(context.Context, string) (store.Followup, error)
+	TeamStatus       func(ctx context.Context, parent, agent string, includeIgnored bool, limit int) (api.TeamStatusResponse, error)
+	SendToReport     func(ctx context.Context, agent string, req api.SendReportRequest) (api.SendReportResponse, error)
+	MarkReportRead   func(ctx context.Context, agent string, throughMessageID int64) (store.AppReadState, error)
+	SetReportIgnored func(ctx context.Context, agent string, ignored bool) (api.ReportIgnoredResponse, error)
 	Tasks            func(context.Context, string, string) (api.TasksResponse, error)
 	Messages         func(context.Context, string, int) (api.MessagesResponse, error)
 	Send             func(ctx context.Context, req api.SendRequest) (api.SendResponse, error)
@@ -297,6 +301,93 @@ func NewServer(d Deps, version string) *mcp.Server {
 		out, err := d.CancelFollowup(ctx, in.ID)
 		return nil, out, err
 	})
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "team_status",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		Description: "Instant, read-only snapshot of direct reports' unread queues, pending approval buttons, active runs, and open items. Excludes ignored reports by default (listing their names under ignored_reports). Use this instead of ask_agent for status checks.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in TeamStatusIn) (*mcp.CallToolResult, api.TeamStatusResponse, error) {
+		if d.TeamStatus == nil {
+			return nil, api.TeamStatusResponse{}, errors.New("team status unavailable")
+		}
+		parent := strings.TrimSpace(in.Parent)
+		agentName := strings.TrimSpace(in.Agent)
+		if strings.Contains(parent, ":") || strings.Contains(agentName, ":") {
+			return nil, api.TeamStatusResponse{}, errors.New("parent and agent must be bare agent names")
+		}
+		limit := in.Limit
+		if limit == 0 {
+			if hasField(req, "limit") {
+				return nil, api.TeamStatusResponse{}, fmt.Errorf("limit must be between 1 and %d", store.MaxRecentAppMessages)
+			}
+			limit = 10
+		}
+		if limit < 1 || limit > store.MaxRecentAppMessages {
+			return nil, api.TeamStatusResponse{}, fmt.Errorf("limit must be between 1 and %d", store.MaxRecentAppMessages)
+		}
+		out, err := d.TeamStatus(ctx, parent, agentName, in.IncludeIgnored, limit)
+		if err != nil {
+			return nil, api.TeamStatusResponse{}, err
+		}
+		if out.Reports == nil {
+			out.Reports = []api.ReportStatus{}
+		}
+		return nil, out, nil
+	})
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "send_to_report",
+		Description: "Post a directive from a manager/COO agent directly into a direct report's main app chat so the instruction and reply stay in that report's conversation history. Returns immediately once queued. By default (notify_parent=true), when the report finishes, ganclaw routes its reply back through the parent agent so you can relay it conversationally.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SendToReportIn) (*mcp.CallToolResult, api.SendReportResponse, error) {
+		if d.SendToReport == nil {
+			return nil, api.SendReportResponse{}, errors.New("report messaging unavailable")
+		}
+		agentName := strings.TrimSpace(in.Agent)
+		prompt := strings.TrimSpace(in.Prompt)
+		from := strings.TrimSpace(in.From)
+		if agentName == "" || prompt == "" {
+			return nil, api.SendReportResponse{}, errors.New("agent and prompt are required")
+		}
+		if strings.Contains(agentName, ":") || strings.Contains(from, ":") {
+			return nil, api.SendReportResponse{}, errors.New("agent and from must be bare agent names")
+		}
+		out, err := d.SendToReport(ctx, agentName, api.SendReportRequest{
+			Prompt:       prompt,
+			From:         from,
+			ReplyTo:      in.ReplyTo,
+			NotifyParent: in.NotifyParent,
+		})
+		return nil, out, err
+	})
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "mark_report_read",
+		Description: "Advance a direct report's shared read cursor through through_message_id once you have briefed the user on those messages (or the user asked to skip/clear them). Updates app unread counts live without swallowing newer messages that arrive later.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in MarkReportReadIn) (*mcp.CallToolResult, store.AppReadState, error) {
+		if d.MarkReportRead == nil {
+			return nil, store.AppReadState{}, errors.New("report read tracking unavailable")
+		}
+		agentName := strings.TrimSpace(in.Agent)
+		if agentName == "" || strings.Contains(agentName, ":") {
+			return nil, store.AppReadState{}, errors.New("agent must be a bare agent name")
+		}
+		if in.ThroughMessageID <= 0 {
+			return nil, store.AppReadState{}, errors.New("through_message_id must be a positive message ID")
+		}
+		out, err := d.MarkReportRead(ctx, agentName, in.ThroughMessageID)
+		return nil, out, err
+	})
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "set_report_ignored",
+		Description: "Temporarily exclude (ignored=true) or re-include (ignored=false) a direct report from its parent/COO's team pulse, status briefings, and completion callbacks. Persists without restarting ganclaw.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SetReportIgnoredIn) (*mcp.CallToolResult, api.ReportIgnoredResponse, error) {
+		if d.SetReportIgnored == nil {
+			return nil, api.ReportIgnoredResponse{}, errors.New("report preferences unavailable")
+		}
+		agentName := strings.TrimSpace(in.Agent)
+		if agentName == "" || strings.Contains(agentName, ":") {
+			return nil, api.ReportIgnoredResponse{}, errors.New("agent must be a bare agent name")
+		}
+		out, err := d.SetReportIgnored(ctx, agentName, in.Ignored)
+		return nil, out, err
+	})
 	return s
 }
 
@@ -306,6 +397,31 @@ func NewServer(d Deps, version string) *mcp.Server {
 type LastMessageIn struct {
 	Agent string `json:"agent,omitempty" jsonschema:"optional agent thread name (see list_agents); omit to return the most recent app messages across all agent threads"`
 	Count int    `json:"count,omitempty" jsonschema:"number of recent messages to return; defaults to 1 (max 50)"`
+}
+
+type TeamStatusIn struct {
+	Parent         string `json:"parent,omitempty" jsonschema:"optional manager/COO agent name to filter direct reports"`
+	Agent          string `json:"agent,omitempty" jsonschema:"optional single report agent name to inspect"`
+	IncludeIgnored bool   `json:"include_ignored,omitempty" jsonschema:"include temporarily ignored reports in the reports list; defaults to false"`
+	Limit          int    `json:"limit,omitempty" jsonschema:"max unread messages per report; defaults to 10 (max 50)"`
+}
+
+type SendToReportIn struct {
+	Agent        string `json:"agent" jsonschema:"direct report agent name to message"`
+	Prompt       string `json:"prompt" jsonschema:"instruction or message to post into that report's main app chat"`
+	From         string `json:"from,omitempty" jsonschema:"optional manager/COO agent name (defaults to the report's configured parent)"`
+	ReplyTo      int64  `json:"reply_to,omitempty" jsonschema:"optional message ID in the report's thread being answered (e.g. an approval button message)"`
+	NotifyParent *bool  `json:"notify_parent,omitempty" jsonschema:"route the report's finished reply back through the parent agent; defaults to true"`
+}
+
+type MarkReportReadIn struct {
+	Agent            string `json:"agent" jsonschema:"direct report agent name"`
+	ThroughMessageID int64  `json:"through_message_id" jsonschema:"exact message ID in the report's thread up to which messages have been briefed or cleared"`
+}
+
+type SetReportIgnoredIn struct {
+	Agent   string `json:"agent" jsonschema:"direct report agent name"`
+	Ignored bool   `json:"ignored" jsonschema:"true to exclude this report from COO briefings and callbacks for now; false to include it again"`
 }
 
 func hasField(req *mcp.CallToolRequest, field string) bool {
