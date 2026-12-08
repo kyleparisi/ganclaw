@@ -83,6 +83,15 @@ struct AgentSummary: Codable, Hashable, Identifiable {
     var unreadCount: Int?
 
     var id: String { name }
+
+    /// Non-negative unread count for UI display.
+    var unread: Int { max(0, unreadCount ?? 0) }
+
+    /// Compact unread badge text ("1"..."99", "99+"), or nil when zero.
+    static func unreadBadgeText(_ count: Int) -> String? {
+        guard count > 0 else { return nil }
+        return count > 99 ? "99+" : String(count)
+    }
 }
 
 struct JobSummary: Codable, Hashable, Identifiable {

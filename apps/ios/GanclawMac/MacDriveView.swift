@@ -87,7 +87,9 @@ struct MacDriveView: View {
     // MARK: Header
 
     private func header(_ d: DriveState) -> some View {
-        HStack(spacing: 10) {
+        let otherUnread = store.state.driveOtherUnreadCount
+        let otherUnreadBadge = AgentSummary.unreadBadgeText(otherUnread)
+        return HStack(spacing: 10) {
             CButton("drive.agent") { agentMenuTrigger += 1 } label: {
                 HStack(spacing: 8) {
                     AgentAvatar(name: d.agent ?? "?", size: 24)
@@ -96,6 +98,16 @@ struct MacDriveView: View {
                         .foregroundStyle(Theme.ink)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    if let badge = otherUnreadBadge {
+                        Text(badge)
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Theme.blue, in: Capsule())
+                            .fixedSize()
+                            .control("drive.agent.unread", label: badge)
+                    }
                     Image(systemName: "chevron.down")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(Theme.muted)
@@ -103,17 +115,17 @@ struct MacDriveView: View {
                 .padding(.leading, 6)
                 .padding(.trailing, 12)
                 .frame(height: 34)
-                .frame(maxWidth: 260, alignment: .leading)
+                .frame(maxWidth: 280, alignment: .leading)
                 .fixedSize(horizontal: true, vertical: false)
                 .background(hoveringAgent ? Theme.chip : Theme.card, in: Capsule(style: .circular))
-                .overlay(Capsule(style: .circular).strokeBorder(Theme.line, lineWidth: 1))
+                .overlay(Capsule(style: .circular).strokeBorder(otherUnread > 0 ? Theme.blue.opacity(0.45) : Theme.line, lineWidth: 1))
                 .contentShape(Capsule(style: .circular))
             }
             .buttonStyle(.plain)
             .overlay(alignment: .bottomLeading) {
                 MacPopUpMenuAnchor(
                     trigger: $agentMenuTrigger,
-                    agents: store.state.sortedAgents,
+                    agents: store.state.driveSelectorAgents,
                     selected: d.agent,
                     onSelect: { store.selectDriveAgent($0) }
                 )
@@ -122,7 +134,7 @@ struct MacDriveView: View {
                 .allowsHitTesting(false)
             }
             .onHover { hoveringAgent = $0 }
-            .accessibilityLabel("Agent: \(d.agent ?? "none")")
+            .accessibilityLabel(MacDriveCopy.agentButtonLabel(agent: d.agent, otherUnread: otherUnread))
 
             Spacer()
 
@@ -532,17 +544,21 @@ private struct MacPopUpMenuAnchor: NSViewRepresentable {
 
     final class Coordinator: NSObject {
         var lastTrigger = 0
+        var selected: String?
         var onSelect: (String) -> Void
-        init(onSelect: @escaping (String) -> Void) { self.onSelect = onSelect }
+        init(selected: String?, onSelect: @escaping (String) -> Void) {
+            self.selected = selected
+            self.onSelect = onSelect
+        }
 
         @objc func picked(_ sender: NSMenuItem) {
-            if let name = sender.representedObject as? String {
+            if let name = sender.representedObject as? String, name != selected {
                 onSelect(name)
             }
         }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(onSelect: onSelect) }
+    func makeCoordinator() -> Coordinator { Coordinator(selected: selected, onSelect: onSelect) }
 
     func makeNSView(context: Context) -> NSView {
         let view = FlippedView(frame: .zero)
@@ -552,22 +568,31 @@ private struct MacPopUpMenuAnchor: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.selected = selected
         context.coordinator.onSelect = onSelect
         guard trigger != context.coordinator.lastTrigger else { return }
         context.coordinator.lastTrigger = trigger
         guard !agents.isEmpty else { return }
 
         let menu = NSMenu()
-        for a in agents {
-            let item = NSMenuItem(
-                title: Theme.displayName(a.name),
-                action: #selector(Coordinator.picked(_:)),
-                keyEquivalent: ""
-            )
-            item.target = context.coordinator
-            item.representedObject = a.name
-            item.state = (a.name == selected) ? .on : .off
-            menu.addItem(item)
+        for entry in MacDriveCopy.agentMenuEntries(for: agents, selected: selected) {
+            switch entry {
+            case .separator:
+                menu.addItem(.separator())
+            case let .agent(name, title, unreadBadge, isSelected):
+                let item = NSMenuItem(
+                    title: title,
+                    action: #selector(Coordinator.picked(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = context.coordinator
+                item.representedObject = name
+                item.state = isSelected ? .on : .off
+                if let unreadBadge {
+                    item.badge = NSMenuItemBadge(string: unreadBadge)
+                }
+                menu.addItem(item)
+            }
         }
         DispatchQueue.main.async {
             guard nsView.window != nil else { return }

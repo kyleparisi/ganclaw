@@ -559,3 +559,71 @@ def test_background_runs_appear_in_running_tab(paired, fake):
     fake.post("/admin/release", {})
     wait_for(lambda: not app.state().get("background_runs"), what="background run cleared")
     app.tap("filter.all")
+
+
+def test_drive_agent_selector_shows_unreads_and_switches(paired, fake):
+    app = paired
+
+    def unread_of(name):
+        return app.agent(name).get("unread_count", 0)
+
+    def other_unread(current):
+        return sum(a.get("unread_count", 0) for a in app.state()["agents"] if a["name"] != current)
+
+    def badge_text(count):
+        return "99+" if count > 99 else str(count)
+
+    app.post("/drive/start", {"agent": "infra"})
+    app.wait_screen("drive")
+
+    builder_before = unread_of("builder")
+    other_before = other_unread("infra")
+    fake.post("/admin/post", {"agent": "builder", "text": "Build finished cleanly."})
+    fake.post("/admin/post", {"agent": "builder", "text": "Ready for release."})
+
+    expected_builder = builder_before + 2
+    expected_other = other_before + 2
+    wait_for(lambda: unread_of("builder") == expected_builder, what="builder unread count")
+    header_badge = wait_for(
+        lambda: (e := app.element("drive.agent.unread")) and e.get("label") == badge_text(expected_other) and e,
+        what="other-agent unread badge on drive selector pill",
+    )
+    assert header_badge["label"] == badge_text(expected_other)
+    app.screenshot("13c-drive-selector-badge")
+
+    app.tap("drive.agent")
+    wait_for(lambda: app.state()["drive"].get("agent_picker_presented"), what="drive agent picker sheet")
+    builder_option = wait_for(lambda: app.element("drive.agent.option.builder"), what="builder option")
+    builder_badge = wait_for(lambda: app.element("drive.agent.unread.builder"), what="builder unread badge")
+    assert builder_badge["label"] == badge_text(expected_builder)
+
+    # Unread agents appear above read agents in the picker.
+    read_names = {a["name"] for a in app.state()["agents"] if a.get("unread_count", 0) == 0}
+    if read_names:
+        read_option = wait_for(
+            lambda: next(
+                (e for e in app.tree()["elements"]
+                 if e.get("id", "").startswith("drive.agent.option.")
+                 and e["id"].removeprefix("drive.agent.option.") in read_names),
+                None,
+            ),
+            what="visible read agent option",
+        )
+        assert builder_option["frame"][1] < read_option["frame"][1], "unread agents should appear above read agents"
+    app.screenshot("13d-drive-agent-picker")
+
+    app.tap("drive.agent.option.builder")
+    wait_for(lambda: app.state()["drive"]["agent"] == "builder", what="switched drive agent to builder")
+    wait_for(lambda: not app.state()["drive"].get("agent_picker_presented"), what="picker dismissed after switch")
+
+    remaining_other = other_unread("builder")
+    if remaining_other > 0:
+        wait_for(
+            lambda: (e := app.element("drive.agent.unread")) and e.get("label") == badge_text(remaining_other),
+            what="header badge updated after switching to builder",
+        )
+    else:
+        wait_for(lambda: app.element("drive.agent.unread") is None, what="header badge hidden when no other unreads")
+
+    app.tap("drive.exit")
+    app.wait_screen("inbox")

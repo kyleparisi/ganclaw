@@ -126,6 +126,7 @@ struct DriveState: Codable, Equatable {
     var lastAnswer: String?
     /// True when the last reply had details beyond the spoken part.
     var transcriptPresented = false
+    var agentPickerPresented = false
     var detailsSaved = false
     /// Replies newer than this message ID are spoken.
     var askedAfter: Int64 = 0
@@ -187,14 +188,33 @@ struct AppState: Codable, Equatable {
     /// Inbox rows in display order: needs-you first, then working agents,
     /// then by latest activity, with agents that have never talked last.
     var sortedAgents: [AgentSummary] {
+        agents.sorted(by: Self.compareInboxOrder)
+    }
+
+    /// Agents ordered for the Drive Mode switcher: agents with unread messages
+    /// first, followed by the rest, each group in inbox order.
+    var driveSelectorAgents: [AgentSummary] {
         agents.sorted { a, b in
-            func rank(_ s: AgentSummary) -> Int { s.needsYou ? 0 : s.state.working ? 1 : s.lastMessage == nil ? 3 : 2 }
-            let (ra, rb) = (rank(a), rank(b))
-            if ra != rb { return ra < rb }
-            let (ta, tb) = (a.lastMessage?.id ?? 0, b.lastMessage?.id ?? 0)
-            if ta != tb { return ta > tb }
-            return a.name < b.name
+            let (ua, ub) = (a.unread > 0, b.unread > 0)
+            if ua != ub { return ua }
+            return Self.compareInboxOrder(a, b)
         }
+    }
+
+    /// Unread messages across agents other than the active Drive Mode agent.
+    var driveOtherUnreadCount: Int {
+        agents.reduce(0) { total, agent in
+            agent.name == drive.agent ? total : total + agent.unread
+        }
+    }
+
+    private static func compareInboxOrder(_ a: AgentSummary, _ b: AgentSummary) -> Bool {
+        func rank(_ s: AgentSummary) -> Int { s.needsYou ? 0 : s.state.working ? 1 : s.lastMessage == nil ? 3 : 2 }
+        let (ra, rb) = (rank(a), rank(b))
+        if ra != rb { return ra < rb }
+        let (ta, tb) = (a.lastMessage?.id ?? 0, b.lastMessage?.id ?? 0)
+        if ta != tb { return ta > tb }
+        return a.name < b.name
     }
 
     var inboxRows: [AgentSummary] {
@@ -282,6 +302,7 @@ struct AppState: Codable, Equatable {
         case driveStart(String)
         case driveExit
         case driveTranscript(Bool)
+        case driveAgentPicker(Bool)
         case driveAgent(String)
         case driveMuted(Bool)
         case driveShortAnswers(Bool)
@@ -452,10 +473,15 @@ struct AppState: Codable, Equatable {
             drive = DriveState(active: true, agent: a, shortAnswers: drive.shortAnswers, phase: .listening)
         case .driveTranscript(let presented):
             drive.transcriptPresented = presented
+            if presented { drive.agentPickerPresented = false }
+        case .driveAgentPicker(let presented):
+            drive.agentPickerPresented = presented
+            if presented { drive.transcriptPresented = false }
         case .driveExit:
             drive = DriveState(shortAnswers: drive.shortAnswers)
         case .driveAgent(let a):
             drive.transcriptPresented = false
+            drive.agentPickerPresented = false
             drive.agent = a
             drive.lastQuestion = nil
             drive.lastAnswer = nil

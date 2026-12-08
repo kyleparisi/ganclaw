@@ -350,6 +350,80 @@ final class AppStateTests: XCTestCase {
         XCTAssertFalse(s.drive.shortAnswers, "the short-answers choice survives exit")
     }
 
+    func testDriveSelectorPrioritizesUnreadsAndCountsOtherAgentUnreads() {
+        XCTAssertNil(AgentSummary.unreadBadgeText(0))
+        XCTAssertNil(AgentSummary.unreadBadgeText(-3))
+        XCTAssertEqual(AgentSummary.unreadBadgeText(5), "5")
+        XCTAssertEqual(AgentSummary.unreadBadgeText(99), "99")
+        XCTAssertEqual(AgentSummary.unreadBadgeText(120), "99+")
+
+        var sales = agent("sales", last: msg(8, "sales"))
+        sales.unreadCount = 2
+        var alerts = agent("alerts", last: msg(4, "alerts"), needsYou: true)
+        alerts.unreadCount = 1
+        var support = agent("support", last: msg(10, "support"), working: true)
+        support.unreadCount = 0
+        var social = agent("social", last: msg(12, "social"))
+        social.unreadCount = -1 // malformed negative count clamps to zero
+        let idle = agent("billing")
+
+        var s = AppState()
+        s.apply(.agentsLoaded([idle, social, support, sales, alerts]))
+
+        XCTAssertEqual(social.unread, 0)
+        // Unread agents come first (needs-you before latest activity), then read agents in inbox order.
+        XCTAssertEqual(s.driveSelectorAgents.map(\.name), ["alerts", "sales", "support", "social", "billing"])
+
+        // Before picking a Drive agent, all unread agents count toward the switcher badge.
+        XCTAssertEqual(s.driveOtherUnreadCount, 3)
+
+        // While talking to sales, only other agents' unreads show on the switcher button.
+        s.apply(.driveStart("sales"))
+        XCTAssertEqual(s.driveOtherUnreadCount, 1)
+
+        // Switching to support surfaces both alerts (1) and sales (2).
+        s.apply(.driveAgent("support"))
+        XCTAssertEqual(s.driveOtherUnreadCount, 3)
+
+        // Clearing alerts' unreads updates both count and ordering.
+        s.apply(.readState("alerts", ReadState(lastReadId: 4, unreadCount: 0)))
+        XCTAssertEqual(s.driveOtherUnreadCount, 2)
+        XCTAssertEqual(s.driveSelectorAgents.map(\.name), ["sales", "alerts", "support", "social", "billing"])
+
+        // When no agents have unreads, driveSelectorAgents matches sortedAgents.
+        s.apply(.readState("sales", ReadState(lastReadId: 8, unreadCount: 0)))
+        XCTAssertEqual(s.driveOtherUnreadCount, 0)
+        XCTAssertEqual(s.driveSelectorAgents.map(\.name), s.sortedAgents.map(\.name))
+    }
+
+    func testDriveAgentPickerAndTranscriptAreMutuallyExclusiveAndDismissOnSwitch() {
+        var s = AppState()
+        s.apply(.driveStart("support"))
+        XCTAssertFalse(s.drive.agentPickerPresented)
+        XCTAssertFalse(s.drive.transcriptPresented)
+
+        s.apply(.driveAgentPicker(true))
+        XCTAssertTrue(s.drive.agentPickerPresented)
+        XCTAssertFalse(s.drive.transcriptPresented)
+
+        s.apply(.driveTranscript(true))
+        XCTAssertTrue(s.drive.transcriptPresented)
+        XCTAssertFalse(s.drive.agentPickerPresented)
+
+        s.apply(.driveAgentPicker(true))
+        XCTAssertTrue(s.drive.agentPickerPresented)
+        XCTAssertFalse(s.drive.transcriptPresented)
+
+        s.apply(.driveAgent("sales"))
+        XCTAssertEqual(s.drive.agent, "sales")
+        XCTAssertFalse(s.drive.agentPickerPresented)
+        XCTAssertFalse(s.drive.transcriptPresented)
+
+        s.apply(.driveAgentPicker(true))
+        s.apply(.driveExit)
+        XCTAssertFalse(s.drive.agentPickerPresented)
+    }
+
     func testSpokenPart() {
         let m = msg(1, text: "Yes, it's live.\n---\nDeployed at 7:58.")
         XCTAssertEqual(m.spokenPart.spoken, "Yes, it's live.")
