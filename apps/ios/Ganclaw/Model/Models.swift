@@ -81,8 +81,16 @@ struct AgentSummary: Codable, Hashable, Identifiable {
     var needsYou: Bool
     var lastReadId: Int64?
     var unreadCount: Int?
+    var parent: String? = nil
+    var parentIgnored: Bool? = nil
 
     var id: String { name }
+
+    /// True when this agent is nested under a parent/COO agent.
+    var isReport: Bool { !(parent ?? "").isEmpty }
+
+    /// True when this report is temporarily excluded from its parent's rollups.
+    var isParentIgnored: Bool { parentIgnored == true }
 
     /// Non-negative unread count for UI display.
     var unread: Int { max(0, unreadCount ?? 0) }
@@ -123,7 +131,7 @@ struct ServerCapabilities: Codable, Equatable {
 /// A WebSocket event from /app/v1/events.
 struct ServerEvent: Codable, Equatable {
     var read: ReadState?
-    var type: String // hello | message | job | delta | agent | read | runs
+    var type: String // hello | message | job | delta | agent | agent_prefs | read | runs
     var message: AppMessage?
     var id: Int64?
     var thread: String?
@@ -131,6 +139,7 @@ struct ServerEvent: Codable, Equatable {
     var agent: String?
     var state: AgentState?
     var runs: [ActiveRun]?
+    var parentIgnored: Bool? = nil
 }
 
 struct ActiveRun: Codable, Hashable, Identifiable {

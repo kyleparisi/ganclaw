@@ -78,6 +78,7 @@ type Channel struct {
 	log       *slog.Logger
 	hub       *hub
 	mu        sync.Mutex
+	agentsMu  sync.RWMutex
 	sendMu    sync.Mutex // serializes app inbox insertion and submission
 	state     map[string]AgentState
 	driveMode map[string]bool
@@ -231,7 +232,7 @@ func (c *Channel) restoreInbox(ctx context.Context, entries []store.AppInboxEntr
 // applyDriveSettings applies the agent's optional drive-mode provider and
 // model overrides to a conversational drive-mode turn.
 func (c *Channel) applyDriveSettings(agentName string, msg *router.Message) {
-	a, ok := c.Agents[agentName]
+	a, ok := c.agent(agentName)
 	if !ok {
 		return
 	}
@@ -246,16 +247,24 @@ func ChatKey(agentName string) string { return "app:" + agentName }
 // Event is pushed to every connected client.
 type Event struct {
 	Read    *store.AppReadState `json:"read,omitempty"`
-	Type    string              `json:"type"` // message | job | delta | agent | read | runs
+	Type    string              `json:"type"` // message | job | delta | agent | agent_prefs | read | runs
 	Message *store.AppMessage   `json:"message,omitempty"`
 	// Delta events carry the whole streamed text so far, so a client that
 	// missed one loses nothing.
-	ID     int64               `json:"id,omitempty"`
-	Thread string              `json:"thread,omitempty"`
-	Text   string              `json:"text,omitempty"`
-	Agent  string              `json:"agent,omitempty"`
-	State  *AgentState         `json:"state,omitempty"`
-	Runs   *[]router.ActiveRun `json:"runs,omitempty"`
+	ID            int64               `json:"id,omitempty"`
+	Thread        string              `json:"thread,omitempty"`
+	Text          string              `json:"text,omitempty"`
+	Agent         string              `json:"agent,omitempty"`
+	State         *AgentState         `json:"state,omitempty"`
+	ParentIgnored *bool               `json:"parent_ignored,omitempty"`
+	Runs          *[]router.ActiveRun `json:"runs,omitempty"`
+}
+
+// PublishParentIgnored broadcasts a direct report's updated parent_ignored
+// state so all paired devices stay in sync without refetching.
+func (c *Channel) PublishParentIgnored(agentName string, ignored bool) {
+	c.setup()
+	c.hub.publish(Event{Type: "agent_prefs", Agent: agentName, ParentIgnored: &ignored})
 }
 
 // PublishRuns pushes the current active-run snapshot to all connected clients.
@@ -355,7 +364,7 @@ func (c *Channel) Post(ctx context.Context, agentName, role, text, job string) (
 // to connected phones.
 func (c *Channel) PostMessage(ctx context.Context, m store.AppMessage) (store.AppMessage, error) {
 	c.setup()
-	if _, ok := c.Agents[m.Thread]; !ok {
+	if _, ok := c.agent(m.Thread); !ok {
 		return store.AppMessage{}, fmt.Errorf("no agent named %q", m.Thread)
 	}
 	m, err := c.Store.AddAppMessage(ctx, m)
@@ -677,12 +686,52 @@ func kindOf(mimeType string) string {
 	}
 }
 
+func (c *Channel) agent(name string) (agent.Agent, bool) {
+	c.agentsMu.RLock()
+	a, ok := c.Agents[name]
+	c.agentsMu.RUnlock()
+	return a, ok
+}
+
+// SetAgentParent updates an agent's configured parent safely while the channel
+// is serving (used by test harnesses). Enforces the depth-1 tree constraint.
+func (c *Channel) SetAgentParent(name, parent string) error {
+	c.agentsMu.Lock()
+	defer c.agentsMu.Unlock()
+	a, ok := c.Agents[name]
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrUnknownAgent, name)
+	}
+	if parent != "" {
+		if parent == name {
+			return fmt.Errorf("agent %q cannot be its own parent", name)
+		}
+		p, ok := c.Agents[parent]
+		if !ok {
+			return fmt.Errorf("unknown parent %q", parent)
+		}
+		if p.Parent != "" {
+			return fmt.Errorf("parent %q already reports to %q (max depth 1)", parent, p.Parent)
+		}
+		for otherName, other := range c.Agents {
+			if otherName != name && other.Parent == name {
+				return fmt.Errorf("agent %q already has report %q (max depth 1)", name, otherName)
+			}
+		}
+	}
+	a.Parent = parent
+	c.Agents[name] = a
+	return nil
+}
+
 // agentNames returns the configured agents, sorted.
 func (c *Channel) agentNames() []string {
+	c.agentsMu.RLock()
 	names := make([]string, 0, len(c.Agents))
 	for n := range c.Agents {
 		names = append(names, n)
 	}
+	c.agentsMu.RUnlock()
 	sort.Strings(names)
 	return names
 }

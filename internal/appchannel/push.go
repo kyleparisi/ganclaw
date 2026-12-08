@@ -69,7 +69,7 @@ func (c *Channel) notify(m store.AppMessage) {
 			return
 		}
 		total := 0
-		for name := range c.Agents {
+		for _, name := range c.agentNames() {
 			total += reads[name].UnreadCount
 		}
 		m.Badge = &total

@@ -627,3 +627,64 @@ def test_drive_agent_selector_shows_unreads_and_switches(paired, fake):
 
     app.tap("drive.exit")
     app.wait_screen("inbox")
+
+
+def test_nested_agent_tree_collapse_rollup_and_ignore(paired, fake):
+    app = paired
+
+    def unread_of(name):
+        return app.agent(name).get("unread_count", 0)
+
+    def badge_text(count):
+        return "99+" if count > 99 else str(count)
+
+    try:
+        fake.post("/admin/parent", {"agent": "builder", "parent": "infra"})
+        fake.post("/admin/parent", {"agent": "research", "parent": "infra"})
+        fake.post("/admin/post", {"agent": "builder", "text": "Release artifacts ready."})
+        fake.post("/admin/post", {"agent": "research", "text": "Competitor note updated."})
+        app.post("/refresh")
+
+        # Parents start collapsed: nested reports are hidden and unreads roll up onto the parent.
+        wait_for(lambda: app.element("inbox.toggle.infra"), what="parent disclosure toggle")
+        wait_for(
+            lambda: unread_of("builder") > 0 and unread_of("research") > 0,
+            what="report unread counts refreshed",
+        )
+        assert app.element("inbox.row.builder") is None, "nested reports start collapsed"
+        assert app.element("inbox.row.research") is None
+
+        def rollup_matches(agents):
+            total = sum(unread_of(name) for name in agents)
+            e = app.element("inbox.unread.infra")
+            return total > 0 and e is not None and e.get("label") == badge_text(total)
+
+        wait_for(
+            lambda: rollup_matches(("infra", "builder", "research")),
+            what="rolled-up unread count on collapsed parent",
+        )
+        app.screenshot("15-inbox-tree-collapsed")
+
+        # Expanding shows reports indented under the parent, with per-agent unread counts.
+        app.tap("inbox.toggle.infra")
+        infra_row = wait_for(lambda: app.element("inbox.row.infra"), what="parent row")
+        builder_row = wait_for(lambda: app.element("inbox.row.builder"), what="expanded builder row")
+        wait_for(lambda: app.element("inbox.row.research"), what="expanded research row")
+        assert builder_row["frame"][0] > infra_row["frame"][0], "reports should be indented under parent"
+        app.screenshot("16-inbox-tree-expanded")
+
+        # Toggling ignore on builder marks it ignored and excludes it from parent rollup when collapsed.
+        app.tap("inbox.ignore.builder")
+        wait_for(lambda: app.agent("builder").get("parent_ignored") is True, what="builder marked ignored")
+        wait_for(lambda: app.element("inbox.ignored.builder"), what="ignored chip shown")
+
+        app.tap("inbox.toggle.infra")
+        wait_for(lambda: app.element("inbox.row.builder") is None, what="reports collapsed again")
+        wait_for(
+            lambda: rollup_matches(("infra", "research")),
+            what="ignored report excluded from collapsed parent rollup",
+        )
+    finally:
+        fake.post("/admin/parent", {"agent": "builder", "parent": ""})
+        fake.post("/admin/parent", {"agent": "research", "parent": ""})
+        app.post("/refresh")

@@ -64,9 +64,7 @@ struct MacRootView: View {
 
     private func sidebar(_ s: AppState) -> some View {
         let query = search.trimmingCharacters(in: .whitespaces).lowercased()
-        let agents = s.sortedAgents.filter {
-            query.isEmpty || $0.name.lowercased().contains(query) || Theme.displayName($0.name).lowercased().contains(query)
-        }
+        let topLevel = s.topLevelAgents
         return List(selection: selection) {
             Section {
                 Label("Running", systemImage: "bolt.horizontal.circle")
@@ -82,20 +80,55 @@ struct MacRootView: View {
             Section("Agents") {
                 if !s.agentsLoaded {
                     ProgressView().controlSize(.small).frame(maxWidth: .infinity)
-                } else if agents.isEmpty {
-                    Text(query.isEmpty ? "No agents configured." : "No matches.")
+                } else if !query.isEmpty {
+                    let filteredAgents = s.sortedAgents.filter {
+                        $0.name.lowercased().contains(query) || Theme.displayName($0.name).lowercased().contains(query)
+                    }
+                    if filteredAgents.isEmpty {
+                        Text("No matches.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(filteredAgents) { a in
+                            let liveParent = a.parent.flatMap { s.agent($0) != nil ? $0 : nil }
+                            sidebarAgentItem(a, state: s, parent: liveParent)
+                        }
+                    }
+                } else if topLevel.isEmpty {
+                    Text("No agents configured.")
                         .foregroundStyle(.secondary)
-                }
-                ForEach(agents) { a in
-                    SidebarAgentRow(agent: a, streaming: s.thread(a.name).streaming)
+                } else {
+                    ForEach(topLevel) { a in
+                        let hasChildren = s.hasReports(a.name)
+                        let expanded = s.isParentExpanded(a.name)
+                        SidebarAgentRow(
+                            agent: a,
+                            streaming: s.thread(a.name).streaming,
+                            displayUnread: s.rollupUnread(for: a),
+                            reportCount: hasChildren ? s.reports(of: a.name).count : 0,
+                            expanded: expanded,
+                            onToggleExpand: hasChildren ? { store.send(.toggleParentExpanded(a.name)) } : nil
+                        )
                         .tag(Route.thread(a.name))
                         .contextMenu {
+                            if hasChildren {
+                                Button(expanded ? "Hide Reports" : "Show Reports") {
+                                    store.send(.toggleParentExpanded(a.name))
+                                }
+                                Divider()
+                            }
                             Button("Drive Mode") { Task { await store.startDrive(a.name) } }
                             if a.state.working {
                                 Button("Stop") { Task { await store.stop(a.name) } }
                             }
                             Button("New Conversation") { Task { await store.reset(a.name) } }
                         }
+
+                        if hasChildren && expanded {
+                            ForEach(s.reports(of: a.name)) { child in
+                                sidebarAgentItem(child, state: s, parent: a.name, indented: true)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -110,6 +143,31 @@ struct MacRootView: View {
                 .help("Talk to an agent hands-free (⇧⌘D)")
                 .disabled(s.agents.isEmpty)
             }
+        }
+    }
+
+    private func sidebarAgentItem(_ a: AgentSummary, state s: AppState, parent: String?, indented: Bool = false) -> some View {
+        SidebarAgentRow(
+            agent: a,
+            streaming: s.thread(a.name).streaming,
+            indented: indented,
+            ignored: !(parent ?? "").isEmpty && a.isParentIgnored
+        )
+        .tag(Route.thread(a.name))
+        .contextMenu {
+            if let parent, !parent.isEmpty {
+                Button(a.isParentIgnored
+                    ? "Include in \(Theme.displayName(parent))"
+                    : "Ignore in \(Theme.displayName(parent))") {
+                    Task { await store.setParentIgnored(a.name, ignored: !a.isParentIgnored) }
+                }
+                Divider()
+            }
+            Button("Drive Mode") { Task { await store.startDrive(a.name) } }
+            if a.state.working {
+                Button("Stop") { Task { await store.stop(a.name) } }
+            }
+            Button("New Conversation") { Task { await store.reset(a.name) } }
         }
     }
 
@@ -181,10 +239,37 @@ struct MacRootView: View {
 struct SidebarAgentRow: View {
     var agent: AgentSummary
     var streaming: [Int64: String] = [:]
+    var displayUnread: Int? = nil
+    var reportCount: Int = 0
+    var expanded: Bool = false
+    var onToggleExpand: (() -> Void)? = nil
+    var indented: Bool = false
+    var ignored: Bool = false
+
+    private var unreadCount: Int {
+        max(0, displayUnread ?? agent.unread)
+    }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            AgentAvatar(name: agent.name, size: 30)
+        HStack(alignment: .center, spacing: indented ? 8 : 10) {
+            if let onToggleExpand {
+                Button(action: onToggleExpand) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(expanded ? "Hide direct reports" : "Show \(reportCount) direct \(reportCount == 1 ? "report" : "reports")")
+                .accessibilityLabel(expanded ? "Hide \(Theme.displayName(agent.name)) reports" : "Show \(Theme.displayName(agent.name)) reports")
+            }
+            if indented {
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(Theme.line)
+                    .frame(width: 1.5, height: 28)
+            }
+            AgentAvatar(name: agent.name, size: indented ? 24 : 30, dim: ignored)
                 .overlay(alignment: .bottomTrailing) {
                     if agent.state.working {
                         Circle().fill(Theme.blue).frame(width: 9, height: 9)
@@ -193,10 +278,16 @@ struct SidebarAgentRow: View {
                     }
                 }
             VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline) {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Text(Theme.displayName(agent.name))
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: indented ? 12.5 : 13, weight: .semibold))
                         .lineLimit(1)
+                    if ignored {
+                        Image(systemName: "bell.slash.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .help("Ignored by parent")
+                    }
                     Spacer(minLength: 4)
                     if let last = agent.lastMessage, !agent.state.working {
                         Text(last.createdAt.shortAgo()).font(.system(size: 11)).foregroundStyle(.secondary)
@@ -212,19 +303,21 @@ struct SidebarAgentRow: View {
                         .foregroundStyle(agent.state.working ? Theme.blue : .secondary)
                         .lineLimit(1)
                     Spacer(minLength: 0)
-                    if let unread = agent.unreadCount, unread > 0 {
-                        Text(unread > 99 ? "99+" : String(unread))
+                    if let badge = AgentSummary.unreadBadgeText(unreadCount) {
+                        Text(badge)
                             .font(.system(size: 11, weight: .bold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6).padding(.vertical, 1)
-                            .background(Theme.blue, in: Capsule())
-                            .accessibilityLabel("\(unread) unread messages")
+                            .background(ignored ? Theme.muted : Theme.blue, in: Capsule())
+                            .accessibilityLabel(unreadCount == 1 ? "1 unread message" : "\(unreadCount) unread messages")
                     }
                 }
             }
         }
+        .padding(.leading, indented ? 14 : 0)
         .padding(.vertical, 3)
-        .accessibilityElement(children: .combine)
+        .opacity(ignored ? 0.68 : 1)
+        .accessibilityElement(children: onToggleExpand == nil ? .combine : .contain)
     }
 
     private var preview: String {

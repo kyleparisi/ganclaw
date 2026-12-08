@@ -117,6 +117,12 @@ struct APIClient {
         return try await send(request("GET", "/app/v1/agents"), as: R.self).agents
     }
 
+    func setParentIgnored(agent: String, ignored: Bool) async throws -> Bool {
+        struct Body: Encodable { var ignored: Bool }
+        struct R: Decodable { var parentIgnored: Bool }
+        return try await sendJSON("PUT", "/app/v1/agents/\(escape(agent))/parent-ignored", body: Body(ignored: ignored), as: R.self).parentIgnored
+    }
+
     func markRead(agent: String, messageID: Int64) async throws -> ReadState {
         struct Body: Encodable { var messageId: Int64 }
         return try await sendJSON("PUT", "/app/v1/threads/\(escape(agent))/read", body: Body(messageId: messageID), as: ReadState.self)

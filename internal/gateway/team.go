@@ -455,6 +455,9 @@ func (g *Gateway) SetReportIgnored(ctx context.Context, reportAgent string, igno
 	if err := st.SetParentIgnored(ctx, reportAgent, ignored); err != nil {
 		return api.ReportIgnoredResponse{}, err
 	}
+	if g.App != nil {
+		g.App.PublishParentIgnored(reportAgent, ignored)
+	}
 	return api.ReportIgnoredResponse{
 		OK:      true,
 		Agent:   reportAgent,

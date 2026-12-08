@@ -41,6 +41,7 @@ func (c *Channel) Handler(version string) http.Handler {
 	auth.HandleFunc("DELETE /app/v1/me/push", c.handleDeletePush)
 	auth.HandleFunc("DELETE /app/v1/me", c.handleUnpair)
 	auth.HandleFunc("GET /app/v1/agents", c.handleAgents)
+	auth.HandleFunc("PUT /app/v1/agents/{agent}/parent-ignored", c.handleParentIgnored)
 	auth.HandleFunc("GET /app/v1/commands", func(w http.ResponseWriter, r *http.Request) {
 		commands := make([]map[string]string, 0, len(router.Commands))
 		for _, command := range router.Commands {
@@ -302,9 +303,11 @@ func (c *Channel) writeTTSError(w http.ResponseWriter, r *http.Request, err erro
 // AgentSummary is one inbox row.
 type AgentSummary struct {
 	store.AppReadState
-	Name  string            `json:"name"`
-	State AgentState        `json:"state"`
-	Last  *store.AppMessage `json:"last_message,omitempty"`
+	Name          string            `json:"name"`
+	Parent        string            `json:"parent,omitempty"`
+	ParentIgnored bool              `json:"parent_ignored,omitempty"`
+	State         AgentState        `json:"state"`
+	Last          *store.AppMessage `json:"last_message,omitempty"`
 	// NeedsYou is true when the newest message is asking the user to pick
 	// a button.
 	NeedsYou bool `json:"needs_you"`
@@ -321,9 +324,24 @@ func (c *Channel) handleAgents(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "failed", "could not load read positions")
 		return
 	}
+	ignored, err := c.Store.ParentIgnoredAgents(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed", "could not load report preferences")
+		return
+	}
 	out := []AgentSummary{}
 	for _, n := range c.agentNames() {
-		s := AgentSummary{Name: n, State: c.agentState(n), AppReadState: reads[n]}
+		a, ok := c.agent(n)
+		if !ok {
+			continue
+		}
+		s := AgentSummary{
+			Name:          n,
+			Parent:        a.Parent,
+			ParentIgnored: a.Parent != "" && ignored[n],
+			State:         c.agentState(n),
+			AppReadState:  reads[n],
+		}
 		if m, ok := last[n]; ok {
 			s.Last = &m
 			s.NeedsYou = len(m.Actions) > 0 && m.Answer == ""
@@ -333,9 +351,39 @@ func (c *Channel) handleAgents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"agents": out})
 }
 
+func (c *Channel) handleParentIgnored(w http.ResponseWriter, r *http.Request) {
+	n, ok := c.agentParam(w, r)
+	if !ok {
+		return
+	}
+	a, _ := c.agent(n)
+	parent := a.Parent
+	if parent == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("agent %q has no parent", n))
+		return
+	}
+	var req struct {
+		Ignored bool `json:"ignored"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	if err := c.Store.SetParentIgnored(r.Context(), n, req.Ignored); err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed", "could not save report preference")
+		return
+	}
+	c.PublishParentIgnored(n, req.Ignored)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"agent":          n,
+		"parent":         parent,
+		"parent_ignored": req.Ignored,
+	})
+}
+
 func (c *Channel) agentParam(w http.ResponseWriter, r *http.Request) (string, bool) {
 	n := r.PathValue("agent")
-	if _, ok := c.Agents[n]; !ok {
+	if _, ok := c.agent(n); !ok {
 		writeErr(w, http.StatusNotFound, "unknown_agent", fmt.Sprintf("no agent named %q", n))
 		return "", false
 	}
@@ -568,7 +616,7 @@ type ParentSendRequest struct {
 // report's main app thread and queues its turn in that thread's conversation.
 func (c *Channel) SendFromParent(ctx context.Context, req ParentSendRequest) (store.AppMessage, error) {
 	c.setup()
-	if _, ok := c.Agents[req.Agent]; !ok {
+	if _, ok := c.agent(req.Agent); !ok {
 		return store.AppMessage{}, fmt.Errorf("%w: %q", ErrUnknownAgent, req.Agent)
 	}
 	text := strings.TrimSpace(req.Text)
@@ -667,7 +715,7 @@ func (c *Channel) handleWarm(w http.ResponseWriter, r *http.Request) {
 			Agent:   n,
 		}
 		if req.DriveMode {
-			a := c.Agents[n]
+			a, _ := c.agent(n)
 			warm.PreferProvider = a.Drive.Provider
 			warm.Settings = a.Drive.Settings
 		}

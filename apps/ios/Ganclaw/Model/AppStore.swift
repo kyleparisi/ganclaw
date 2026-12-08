@@ -14,6 +14,7 @@ final class AppStore {
     @ObservationIgnored let platform: Platform
     @ObservationIgnored private var threadLoadGeneration: [String: Int] = [:]
     @ObservationIgnored private var runsEventGeneration = 0
+    @ObservationIgnored private var parentPrefsGeneration: [String: Int] = [:]
     @ObservationIgnored private var attachmentData: [String: Data] = [:]
     @ObservationIgnored private var draftAttachmentData: [String: Data] = [:]
     @ObservationIgnored private var draftUploadTasks: [String: Task<Void, Never>] = [:]
@@ -355,6 +356,7 @@ final class AppStore {
         for task in draftUploadTasks.values { task.cancel() }
         draftUploadTasks = [:]
         draftAttachmentData = [:]
+        parentPrefsGeneration = [:]
         notifiedMessageIDs = []
         send(.unpaired(reason: reason == "" ? nil : reason))
     }
@@ -427,6 +429,7 @@ final class AppStore {
     func refresh() async {
         guard let client else { return }
         let runsGen = runsEventGeneration
+        let prefsGen = parentPrefsGeneration
         do {
             async let agents = client.agents()
             async let jobs = client.jobs()
@@ -436,7 +439,17 @@ final class AppStore {
             let r = try? await runs
             let m = try? await me
             guard self.client?.baseURL == client.baseURL, self.client?.token == client.token else { return }
-            send(.agentsLoaded(a))
+            let mergedAgents = a.map { incoming in
+                var value = incoming
+                // Preserve a newer live parent_ignored toggle/event that landed while GET /agents was in flight.
+                if value.isReport,
+                   parentPrefsGeneration[value.name] != prefsGen[value.name],
+                   let previous = state.agent(value.name) {
+                    value.parentIgnored = previous.parentIgnored
+                }
+                return value
+            }
+            send(.agentsLoaded(mergedAgents))
             send(.jobsLoaded(j))
             // Don't let a slower HTTP snapshot overwrite a newer WebSocket runs event.
             if let r, runsEventGeneration == runsGen { send(.activeRunsLoaded(r)) }
@@ -564,6 +577,17 @@ final class AppStore {
 
     func reset(_ agent: String) async {
         do { try await client?.reset(agent: agent) } catch { fail(error) }
+    }
+
+    func setParentIgnored(_ agent: String, ignored: Bool) async {
+        guard let client else { return }
+        do {
+            let saved = try await client.setParentIgnored(agent: agent, ignored: ignored)
+            parentPrefsGeneration[agent, default: 0] += 1
+            send(.agentParentIgnored(agent, saved))
+        } catch {
+            fail(error)
+        }
     }
 
     // MARK: Inline composer attachments
@@ -816,6 +840,9 @@ final class AppStore {
         }
         if e.type == "runs", e.runs != nil {
             runsEventGeneration += 1
+        }
+        if e.type == "agent_prefs", let agent = e.agent, e.parentIgnored != nil {
+            parentPrefsGeneration[agent, default: 0] += 1
         }
         send(.event(e))
         if e.type == "read", let thread = e.thread, let read = e.read, read.unreadCount == 0 {

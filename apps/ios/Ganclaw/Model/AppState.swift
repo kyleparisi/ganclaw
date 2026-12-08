@@ -142,6 +142,7 @@ struct AppState: Codable, Equatable {
     var commands: [SlashCommand] = SlashCommand.builtIn
     var agents: [AgentSummary] = []
     var agentsLoaded = false
+    var expandedParents: Set<String> = []
     var filter: InboxFilter = .all
     var threads: [String: ThreadState] = [:]
     var activeRuns: [ActiveRun] = []
@@ -189,6 +190,66 @@ struct AppState: Codable, Equatable {
     /// then by latest activity, with agents that have never talked last.
     var sortedAgents: [AgentSummary] {
         agents.sorted(by: Self.compareInboxOrder)
+    }
+
+    /// Direct reports of `parent` in inbox order.
+    func reports(of parent: String) -> [AgentSummary] {
+        sortedAgents.filter { $0.parent == parent }
+    }
+
+    /// Active (non-ignored) direct reports of `parent` in inbox order.
+    func activeReports(of parent: String) -> [AgentSummary] {
+        reports(of: parent).filter { !$0.isParentIgnored }
+    }
+
+    func hasReports(_ parent: String) -> Bool {
+        agents.contains { $0.parent == parent }
+    }
+
+    func isParentExpanded(_ parent: String) -> Bool {
+        expandedParents.contains(parent)
+    }
+
+    /// Unread count displayed on a top-level agent row: rolls up active
+    /// (non-ignored) direct reports while collapsed, and shows only the
+    /// agent's own unread count while expanded to avoid double-counting.
+    func rollupUnread(for agent: AgentSummary) -> Int {
+        guard hasReports(agent.name), !isParentExpanded(agent.name) else { return agent.unread }
+        return agent.unread + activeReports(of: agent.name).reduce(0) { $0 + $1.unread }
+    }
+
+    /// Top-level agents for the nested Agents list (agents with no parent, plus
+    /// any orphaned agent whose parent isn't in `agents`). Parents sort using
+    /// their rolled-up active-report activity so an urgent report surfaces its
+    /// collapsed parent.
+    var topLevelAgents: [AgentSummary] {
+        let names = Set(agents.map(\.name))
+        let roots = agents.filter { a in
+            guard let p = a.parent, !p.isEmpty else { return true }
+            return !names.contains(p)
+        }
+        func key(_ a: AgentSummary) -> (rank: Int, lastID: Int64, name: String) {
+            let children = agents.filter { $0.parent == a.name && !$0.isParentIgnored }
+            let needsYou = a.needsYou || children.contains(where: \.needsYou)
+            let working = a.state.working || children.contains { $0.state.working }
+            var lastID = a.lastMessage?.id ?? 0
+            var hasMessage = a.lastMessage != nil
+            for c in children {
+                if let m = c.lastMessage {
+                    hasMessage = true
+                    if m.id > lastID { lastID = m.id }
+                }
+            }
+            let rank = needsYou ? 0 : working ? 1 : hasMessage ? 2 : 3
+            return (rank, lastID, a.name)
+        }
+        let keyed = roots.map { ($0, key($0)) }
+        return keyed.sorted { lhs, rhs in
+            let (ka, kb) = (lhs.1, rhs.1)
+            if ka.rank != kb.rank { return ka.rank < kb.rank }
+            if ka.lastID != kb.lastID { return ka.lastID > kb.lastID }
+            return ka.name < kb.name
+        }.map(\.0)
     }
 
     /// Agents ordered for the Drive Mode switcher: agents with unread messages
@@ -275,6 +336,8 @@ struct AppState: Codable, Equatable {
         case event(ServerEvent)
 
         case setFilter(InboxFilter)
+        case toggleParentExpanded(String)
+        case agentParentIgnored(String, Bool)
         case setPath([Route])
         case push(Route)
         case pop
@@ -411,6 +474,16 @@ struct AppState: Codable, Equatable {
 
         case .setFilter(let f):
             filter = f
+        case .toggleParentExpanded(let parent):
+            if expandedParents.contains(parent) {
+                expandedParents.remove(parent)
+            } else {
+                expandedParents.insert(parent)
+            }
+        case let .agentParentIgnored(name, ignored):
+            if let i = agents.firstIndex(where: { $0.name == name }) {
+                agents[i].parentIgnored = ignored
+            }
         case .setPath(let p):
             path = p
         case .push(let r):
@@ -536,6 +609,11 @@ struct AppState: Codable, Equatable {
         case "agent":
             guard let a = e.agent, let st = e.state else { return }
             setState(a, st)
+        case "agent_prefs":
+            if let a = e.agent, let ignored = e.parentIgnored,
+               let i = agents.firstIndex(where: { $0.name == a }) {
+                agents[i].parentIgnored = ignored
+            }
         case "runs":
             if let runs = e.runs { activeRuns = runs }
         default:
