@@ -17,9 +17,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -86,7 +88,7 @@ func run(addr, adminAddr, dir string, delay time.Duration) error {
 		agents[n] = agent.Agent{Name: n, Workspace: ws}
 	}
 	f := &fake{hold: make(chan struct{}), delay: delay}
-	r := router.New(ctx, router.Config{Agents: agents, Store: st, Run: f.run, Logger: log, TypingInterval: 500 * time.Millisecond})
+	r := router.New(ctx, router.Config{Agents: maps.Clone(agents), Store: st, Run: f.run, Logger: log, TypingInterval: 500 * time.Millisecond})
 	ch := &appchannel.Channel{Agents: agents, Store: st, Submit: r.Submit, ActiveRuns: r.ActiveRuns, FilesDir: filepath.Join(dir, "app-files"), Logger: log}
 	r.SetOnRunsChanged(ch.PublishRuns)
 	if err := ch.Start(ctx); err != nil {
@@ -257,6 +259,26 @@ func (f *fake) admin(ch *appchannel.Channel, st *store.Store, dir string) http.H
 		if err := seed(r.Context(), st, dir); err != nil {
 			http.Error(w, err.Error(), 500)
 			return
+		}
+		writeJSON(w, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("POST /admin/parent", func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Agent, Parent string }
+		if json.NewDecoder(r.Body).Decode(&req) != nil {
+			http.Error(w, "bad json", 400)
+			return
+		}
+		if err := ch.SetAgentParent(req.Agent, req.Parent); err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, appchannel.ErrUnknownAgent) {
+				status = http.StatusNotFound
+			}
+			http.Error(w, err.Error(), status)
+			return
+		}
+		if req.Parent == "" {
+			_ = st.SetParentIgnored(r.Context(), req.Agent, false)
+			ch.PublishParentIgnored(req.Agent, false)
 		}
 		writeJSON(w, map[string]bool{"ok": true})
 	})

@@ -424,6 +424,82 @@ final class AppStateTests: XCTestCase {
         XCTAssertFalse(s.drive.agentPickerPresented)
     }
 
+    func testAgentTreeStartsCollapsedRollsUpActiveUnreadsAndHandlesIgnoreEvents() throws {
+        // Backward-compatible decoding without tree fields.
+        let legacy = try JSON.decoder.decode(AgentSummary.self,
+            from: Data(#"{"name":"support","state":{"working":false},"needs_you":false}"#.utf8))
+        XCTAssertNil(legacy.parent)
+        XCTAssertFalse(legacy.isReport)
+        XCTAssertFalse(legacy.isParentIgnored)
+
+        let nested = try JSON.decoder.decode(AgentSummary.self,
+            from: Data(#"{"name":"sales","state":{"working":false},"needs_you":false,"parent":"coo","parent_ignored":true,"unread_count":4}"#.utf8))
+        XCTAssertEqual(nested.parent, "coo")
+        XCTAssertTrue(nested.isReport)
+        XCTAssertTrue(nested.isParentIgnored)
+
+        var coo = agent("coo", last: msg(2, "coo"))
+        coo.unreadCount = 1
+        var sales = agent("sales", last: msg(10, "sales"), needsYou: true)
+        sales.parent = "coo"
+        sales.unreadCount = 2
+        var alerts = agent("alerts", last: msg(12, "alerts"))
+        alerts.parent = "coo"
+        alerts.parentIgnored = true
+        alerts.unreadCount = 5
+        var solo = agent("solo", last: msg(6, "solo"))
+        solo.unreadCount = 0
+
+        var s = AppState()
+        s.apply(.agentsLoaded([solo, alerts, sales, coo]))
+
+        // Parents start collapsed by default.
+        XCTAssertFalse(s.isParentExpanded("coo"))
+        XCTAssertTrue(s.hasReports("coo"))
+        XCTAssertFalse(s.hasReports("solo"))
+
+        // Top-level list omits nested reports and bubbles COO up because active report sales needsYou.
+        XCTAssertEqual(s.topLevelAgents.map(\.name), ["coo", "solo"])
+        XCTAssertEqual(s.reports(of: "coo").map(\.name), ["sales", "alerts"])
+
+        // Collapsed parent rolls up own + active reports (excluding ignored alerts).
+        XCTAssertEqual(s.rollupUnread(for: s.agent("coo")!), 3)
+        XCTAssertEqual(s.rollupUnread(for: s.agent("solo")!), 0)
+
+        // Expanded parent shows only its own unread count to avoid double-counting.
+        s.apply(.toggleParentExpanded("coo"))
+        XCTAssertTrue(s.isParentExpanded("coo"))
+        XCTAssertEqual(s.rollupUnread(for: s.agent("coo")!), 1)
+
+        // Collapsing again restores rollup; live agent_prefs event updates rollup immediately.
+        s.apply(.toggleParentExpanded("coo"))
+        XCTAssertFalse(s.isParentExpanded("coo"))
+        let unignore = try JSON.decoder.decode(ServerEvent.self,
+            from: Data(#"{"type":"agent_prefs","agent":"alerts","parent_ignored":false}"#.utf8))
+        s.apply(.event(unignore))
+        XCTAssertFalse(s.agent("alerts")!.isParentIgnored)
+        XCTAssertEqual(s.rollupUnread(for: s.agent("coo")!), 8)
+
+        s.apply(.agentParentIgnored("sales", true))
+        XCTAssertTrue(s.agent("sales")!.isParentIgnored)
+        XCTAssertEqual(s.rollupUnread(for: s.agent("coo")!), 6)
+
+        // Running and needsYou filters stay flat so active reports aren't hidden inside collapsed parents.
+        let workingEvent = try JSON.decoder.decode(ServerEvent.self,
+            from: Data(#"{"type":"agent","agent":"sales","state":{"working":true,"detail":"Drafting"}}"#.utf8))
+        s.apply(.event(workingEvent))
+        s.apply(.setFilter(.running))
+        XCTAssertEqual(s.inboxRows.map(\.name), ["sales"])
+        s.apply(.setFilter(.needsYou))
+        XCTAssertEqual(s.inboxRows.map(\.name), ["sales"])
+
+        // Orphaned reports whose parent isn't in `agents` still surface at top level.
+        var orphan = agent("orphan", last: msg(1, "orphan"))
+        orphan.parent = "missing-parent"
+        s.apply(.agentsLoaded([coo, sales, orphan]))
+        XCTAssertEqual(s.topLevelAgents.map(\.name), ["coo", "orphan"])
+    }
+
     func testSpokenPart() {
         let m = msg(1, text: "Yes, it's live.\n---\nDeployed at 7:58.")
         XCTAssertEqual(m.spokenPart.spoken, "Yes, it's live.")

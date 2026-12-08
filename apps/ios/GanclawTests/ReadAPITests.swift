@@ -50,4 +50,22 @@ final class ReadAPITests: XCTestCase {
         XCTAssertEqual(runs[0].label, "code-review")
         XCTAssertEqual(runs[0].appThread, false)
     }
+
+    func testSetParentIgnoredUsesAuthenticatedAgentEndpoint() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ReadProtocol.self]
+        let api = APIClient(baseURL: URL(string: "https://example.com")!, token: "example-token", session: URLSession(configuration: config))
+        ReadProtocol.body = #"{"ok":true,"agent":"sales","parent":"coo","parent_ignored":true}"#
+        defer {
+            ReadProtocol.inspect = nil
+            ReadProtocol.body = #"{"last_read_id":42,"unread_count":0}"#
+        }
+        ReadProtocol.inspect = { request in
+            XCTAssertEqual(request.httpMethod, "PUT")
+            XCTAssertEqual(request.url?.path, "/app/v1/agents/sales/parent-ignored")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer example-token")
+        }
+        let ignored = try await api.setParentIgnored(agent: "sales", ignored: true)
+        XCTAssertTrue(ignored)
+    }
 }

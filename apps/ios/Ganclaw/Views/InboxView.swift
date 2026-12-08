@@ -55,7 +55,7 @@ struct InboxView: View {
 
     @ViewBuilder
     private func rows(_ s: AppState) -> some View {
-        let rows = s.inboxRows
+        let rows = s.filter == .all ? s.topLevelAgents : s.inboxRows
         let background = s.filter == .running ? s.backgroundRuns : []
         VStack(spacing: 8) {
             if !s.agentsLoaded {
@@ -67,8 +67,12 @@ struct InboxView: View {
                     .control("inbox.empty")
             }
             ForEach(rows) { a in
-                CButton("inbox.row.\(a.name)") { store.openThread(a.name) } label: { AgentRow(agent: a, streaming: s.thread(a.name).streaming) }
-                    .buttonStyle(.plain)
+                if s.filter == .all, s.hasReports(a.name) {
+                    parentGroup(a, state: s)
+                } else {
+                    CButton("inbox.row.\(a.name)") { store.openThread(a.name) } label: { AgentRow(agent: a, streaming: s.thread(a.name).streaming) }
+                        .buttonStyle(.plain)
+                }
             }
             ForEach(background) { run in
                 CButton("running.row.\(run.id)") { open(run, state: s) } label: { ActiveRunRow(run: run) }
@@ -78,6 +82,118 @@ struct InboxView: View {
                 CButton("inbox.jobs") { store.send(.push(.jobs)) } label: { JobsSummaryRow(jobs: s.jobs) }
                     .buttonStyle(.plain)
                     .padding(.top, 4)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func parentGroup(_ parent: AgentSummary, state s: AppState) -> some View {
+        let reports = s.reports(of: parent.name)
+        let expanded = s.isParentExpanded(parent.name)
+        let rollupUnread = s.rollupUnread(for: parent)
+        let ignoredCount = reports.filter(\.isParentIgnored).count
+        let activeNeedsYou = reports.contains { !$0.isParentIgnored && $0.needsYou }
+        let activeWorking = reports.contains { !$0.isParentIgnored && $0.state.working }
+        VStack(spacing: 6) {
+            VStack(spacing: 0) {
+                CButton("inbox.row.\(parent.name)") { store.openThread(parent.name) } label: {
+                    AgentRow(
+                        agent: parent,
+                        streaming: s.thread(parent.name).streaming,
+                        displayUnread: rollupUnread,
+                        chrome: false
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Theme.lineSoft.frame(height: 1)
+
+                CButton("inbox.toggle.\(parent.name)") { store.send(.toggleParentExpanded(parent.name)) } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Theme.muted)
+                            .frame(width: 12)
+                        Text(reports.count == 1 ? "1 report" : "\(reports.count) reports")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(Theme.text2)
+                        if !expanded && activeNeedsYou {
+                            Circle().fill(Theme.amber).frame(width: 6, height: 6)
+                            Text("Needs you")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Theme.amber)
+                        } else if !expanded && activeWorking {
+                            Circle().fill(Theme.blue).frame(width: 6, height: 6)
+                            Text("Running")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Theme.blue)
+                        }
+                        if ignoredCount > 0 {
+                            Text("· \(ignoredCount) ignored")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Theme.muted)
+                        }
+                        Spacer()
+                        Text(expanded ? "Hide" : "Show")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(height: 38)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(expanded ? "Hide \(Theme.displayName(parent.name)) reports" : "Show \(Theme.displayName(parent.name)) reports")
+            }
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Theme.line))
+
+            if expanded {
+                VStack(spacing: 6) {
+                    ForEach(reports) { child in
+                        HStack(spacing: 8) {
+                            CButton("inbox.row.\(child.name)") { store.openThread(child.name) } label: {
+                                AgentRow(
+                                    agent: child,
+                                    streaming: s.thread(child.name).streaming,
+                                    compact: true,
+                                    ignored: child.isParentIgnored
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            CButton("inbox.ignore.\(child.name)") {
+                                Task { await store.setParentIgnored(child.name, ignored: !child.isParentIgnored) }
+                            } label: {
+                                Image(systemName: child.isParentIgnored ? "bell.slash.fill" : "bell")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(child.isParentIgnored ? Theme.muted : Theme.text2)
+                                    .frame(width: 38, height: 38)
+                                    .background(child.isParentIgnored ? Theme.segment : Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.line))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(child.isParentIgnored
+                                ? "Include \(Theme.displayName(child.name)) in \(Theme.displayName(parent.name))"
+                                : "Ignore \(Theme.displayName(child.name)) in \(Theme.displayName(parent.name))")
+                        }
+                        .contextMenu {
+                            Button(child.isParentIgnored
+                                ? "Include in \(Theme.displayName(parent.name))"
+                                : "Ignore in \(Theme.displayName(parent.name))") {
+                                Task { await store.setParentIgnored(child.name, ignored: !child.isParentIgnored) }
+                            }
+                        }
+                    }
+                }
+                .padding(.leading, 12)
+                .overlay(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(Theme.line)
+                        .frame(width: 2)
+                        .padding(.vertical, 6)
+                }
+                .padding(.leading, 14)
             }
         }
     }
@@ -149,30 +265,47 @@ struct FilterBar: View {
 struct AgentRow: View {
     var agent: AgentSummary
     var streaming: [Int64: String] = [:]
+    var displayUnread: Int? = nil
+    var chrome: Bool = true
+    var compact: Bool = false
+    var ignored: Bool = false
+
+    private var unreadCount: Int {
+        max(0, displayUnread ?? agent.unread)
+    }
 
     private var idle: Bool {
-        guard !agent.state.working, !agent.needsYou else { return false }
+        guard chrome, !agent.state.working, !agent.needsYou, unreadCount == 0 else { return false }
         guard let last = agent.lastMessage else { return true }
         return Date().timeIntervalSince(last.createdAt) > 86400
     }
 
     var body: some View {
-        HStack(alignment: idle ? .center : .top, spacing: 12) {
-            AgentAvatar(name: agent.name, dim: idle)
-            VStack(alignment: .leading, spacing: 4) {
+        let row = HStack(alignment: idle ? .center : .top, spacing: compact ? 10 : 12) {
+            AgentAvatar(name: agent.name, size: compact ? 36 : 44, dim: idle || ignored)
+            VStack(alignment: .leading, spacing: compact ? 3 : 4) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(Theme.displayName(agent.name))
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(idle ? Theme.text2 : Theme.ink)
+                        .font(.system(size: compact ? 15 : 16, weight: .semibold))
+                        .foregroundStyle((idle || ignored) ? Theme.text2 : Theme.ink)
+                        .lineLimit(1)
+                    if ignored {
+                        Text("Ignored")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Theme.muted)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Theme.segment, in: Capsule())
+                            .control("inbox.ignored.\(agent.name)", label: "Ignored")
+                    }
                     Spacer()
-                    if let unread = agent.unreadCount, unread > 0 {
-                        Text(unread > 99 ? "99+" : String(unread))
+                    if let badge = AgentSummary.unreadBadgeText(unreadCount) {
+                        Text(badge)
                             .font(.system(size: 12, weight: .bold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 7).padding(.vertical, 3)
-                            .background(Theme.blue, in: Capsule())
-                            .accessibilityLabel("\(unread) unread messages")
-                            .control("inbox.unread.\(agent.name)")
+                            .background(ignored ? Theme.muted : Theme.blue, in: Capsule())
+                            .accessibilityLabel(unreadCount == 1 ? "1 unread message" : "\(unreadCount) unread messages")
+                            .control("inbox.unread.\(agent.name)", label: badge)
                     }
                     if agent.state.working {
                         Text("Running").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.blue)
@@ -181,20 +314,28 @@ struct AgentRow: View {
                     }
                 }
                 preview
-                    .font(.system(size: 14))
-                    .foregroundStyle(idle ? Theme.muted : Theme.text2)
+                    .font(.system(size: compact ? 13 : 14))
+                    .foregroundStyle((idle || ignored) ? Theme.muted : Theme.text2)
                     .lineLimit(1)
                 if !idle { chips }
             }
         }
-        .padding(14)
-        .background(idle ? Color.clear : Theme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(idle ? Color(hex: 0xD6D3CB) : Theme.line, style: StrokeStyle(lineWidth: 1, dash: idle ? [5, 4] : []))
-        }
+        .padding(compact ? 11 : 14)
+        .opacity(ignored ? 0.72 : 1)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+
+        if chrome {
+            let radius: CGFloat = compact ? 14 : 18
+            row
+                .background(idle ? Color.clear : Theme.card, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .stroke(idle ? Color(hex: 0xD6D3CB) : Theme.line, style: StrokeStyle(lineWidth: 1, dash: idle ? [5, 4] : []))
+                }
+        } else {
+            row
+        }
     }
 
     @ViewBuilder

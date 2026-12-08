@@ -203,3 +203,91 @@ func TestSendFromParent(t *testing.T) {
 		}
 	})
 }
+
+func TestAgentParentMetadataAndIgnoreEndpoint(t *testing.T) {
+	subject := (*harness).do
+
+	t.Run("Exposes parent and parent_ignored in /app/v1/agents, toggles via PUT, and broadcasts agent_prefs", func(t *testing.T) {
+		h := newHarness(t, func(provider.Request) string { return "ok" })
+		h.pair()
+		h.ch.Agents["sales"] = agent.Agent{Name: "sales", Workspace: t.TempDir(), Parent: "infra"}
+
+		sub := h.ch.hub.subscribe()
+		defer h.ch.hub.unsubscribe(sub)
+
+		var inbox struct {
+			Agents []AgentSummary `json:"agents"`
+		}
+		require.Equal(t, http.StatusOK, subject(h, "GET", "/app/v1/agents", nil, &inbox))
+		byName := map[string]AgentSummary{}
+		for _, a := range inbox.Agents {
+			byName[a.Name] = a
+		}
+		assert.Equal(t, "infra", byName["sales"].Parent)
+		assert.False(t, byName["sales"].ParentIgnored)
+
+		var resp struct {
+			OK            bool   `json:"ok"`
+			Agent         string `json:"agent"`
+			Parent        string `json:"parent"`
+			ParentIgnored bool   `json:"parent_ignored"`
+		}
+		require.Equal(t, http.StatusOK, subject(h, "PUT", "/app/v1/agents/sales/parent-ignored", map[string]bool{"ignored": true}, &resp))
+		assert.True(t, resp.OK)
+		assert.Equal(t, "sales", resp.Agent)
+		assert.Equal(t, "infra", resp.Parent)
+		assert.True(t, resp.ParentIgnored)
+
+		select {
+		case event := <-sub.ch:
+			assert.Equal(t, "agent_prefs", event.Type)
+			assert.Equal(t, "sales", event.Agent)
+			require.NotNil(t, event.ParentIgnored)
+			assert.True(t, *event.ParentIgnored)
+		case <-time.After(time.Second):
+			t.Fatal("missing agent_prefs event")
+		}
+
+		require.Equal(t, http.StatusOK, subject(h, "GET", "/app/v1/agents", nil, &inbox))
+		byName = map[string]AgentSummary{}
+		for _, a := range inbox.Agents {
+			byName[a.Name] = a
+		}
+		assert.True(t, byName["sales"].ParentIgnored)
+
+		// Rejects standalone agent, unknown agent, and unauthenticated requests.
+		assert.Equal(t, http.StatusBadRequest, subject(h, "PUT", "/app/v1/agents/infra/parent-ignored", map[string]bool{"ignored": true}, nil))
+		assert.Equal(t, http.StatusNotFound, subject(h, "PUT", "/app/v1/agents/missing/parent-ignored", map[string]bool{"ignored": true}, nil))
+		h.token = ""
+		assert.Equal(t, http.StatusUnauthorized, subject(h, "PUT", "/app/v1/agents/sales/parent-ignored", map[string]bool{"ignored": false}, nil))
+	})
+
+	t.Run("SetAgentParent enforces depth-1 and clears parent_ignored from /app/v1/agents when unparented", func(t *testing.T) {
+		h := newHarness(t, func(provider.Request) string { return "ok" })
+		h.pair()
+		h.ch.Agents["sales"] = agent.Agent{Name: "sales", Workspace: t.TempDir()}
+		h.ch.Agents["support"] = agent.Agent{Name: "support", Workspace: t.TempDir()}
+
+		assert.ErrorIs(t, h.ch.SetAgentParent("missing", "infra"), ErrUnknownAgent)
+		assert.Error(t, h.ch.SetAgentParent("sales", "sales"))
+		assert.Error(t, h.ch.SetAgentParent("sales", "missing"))
+		require.NoError(t, h.ch.SetAgentParent("sales", "infra"))
+		// Depth-1: neither a report can parent another nor a parent can become a report.
+		assert.Error(t, h.ch.SetAgentParent("support", "sales"))
+		assert.Error(t, h.ch.SetAgentParent("infra", "support"))
+
+		require.Equal(t, http.StatusOK, subject(h, "PUT", "/app/v1/agents/sales/parent-ignored", map[string]bool{"ignored": true}, nil))
+		require.NoError(t, h.ch.SetAgentParent("sales", ""))
+
+		var inbox struct {
+			Agents []AgentSummary `json:"agents"`
+		}
+		require.Equal(t, http.StatusOK, subject(h, "GET", "/app/v1/agents", nil, &inbox))
+		byName := map[string]AgentSummary{}
+		for _, a := range inbox.Agents {
+			byName[a.Name] = a
+		}
+		assert.Empty(t, byName["sales"].Parent)
+		assert.False(t, byName["sales"].ParentIgnored)
+	})
+}
