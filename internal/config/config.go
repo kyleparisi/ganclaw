@@ -253,6 +253,8 @@ func (t TTS) APIKey(getenv func(string) string) (string, error) {
 type Agent struct {
 	Name      string `toml:"name"`
 	Workspace string `toml:"workspace"`
+	// Parent optionally nests this agent under a manager/COO agent (max depth 1).
+	Parent string `toml:"parent"`
 	// InstructionFiles are read from the workspace, in order, and sent as
 	// the system prompt when a conversation starts. Missing files are
 	// skipped.
@@ -399,6 +401,7 @@ func (c *Config) Validate() error {
 		errs = append(errs, errors.New("transcribe: model is required when whisper_bin is set"))
 	}
 	agents := map[string]bool{}
+	parents := map[string]string{}
 	for i, a := range c.Agents {
 		if a.AntigravityMode != "" && a.AntigravityMode != "accept-edits" && a.AntigravityMode != "plan" && a.AntigravityMode != "auto" {
 			errs = append(errs, fmt.Errorf("agent %q: invalid antigravity_mode", a.Name))
@@ -416,6 +419,22 @@ func (c *Config) Validate() error {
 			errs = append(errs, fmt.Errorf("agent %q: workspace is required", a.Name))
 		}
 		agents[a.Name] = true
+		if a.Name != "" && a.Parent != "" {
+			parents[a.Name] = a.Parent
+		}
+	}
+	for _, a := range c.Agents {
+		if a.Parent == "" {
+			continue
+		}
+		switch {
+		case a.Parent == a.Name:
+			errs = append(errs, fmt.Errorf("agent %q: cannot be its own parent", a.Name))
+		case !agents[a.Parent]:
+			errs = append(errs, fmt.Errorf("agent %q: unknown parent %q", a.Name, a.Parent))
+		case parents[a.Parent] != "":
+			errs = append(errs, fmt.Errorf("agent %q: parent %q already has a parent (max tree depth is 1)", a.Name, a.Parent))
+		}
 	}
 	bots := map[string]bool{}
 	for i, t := range c.Telegram {

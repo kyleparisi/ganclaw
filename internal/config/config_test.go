@@ -563,4 +563,80 @@ provider = "claude"
 		_, err := subject(writeConfig(t, body))
 		assert.ErrorContains(t, err, `agent "mail": drive_provider "antigravity" is not in providers`)
 	})
+
+	t.Run("Allows depth-1 parent links between configured agents", func(t *testing.T) {
+		cfg, err := subject(writeConfig(t, `
+state_dir = "/var/lib/ganclaw"
+
+[[agents]]
+name = "coo"
+workspace = "/srv/agents/coo"
+
+[[agents]]
+name = "sales"
+workspace = "/srv/agents/sales"
+parent = "coo"
+
+[[agents]]
+name = "support"
+workspace = "/srv/agents/support"
+parent = "coo"
+
+[[agents]]
+name = "alerts"
+workspace = "/srv/agents/alerts"
+`))
+		require.NoError(t, err)
+		sales, ok := cfg.Agent("sales")
+		require.True(t, ok)
+		assert.Equal(t, "coo", sales.Parent)
+		alerts, ok := cfg.Agent("alerts")
+		require.True(t, ok)
+		assert.Empty(t, alerts.Parent)
+	})
+
+	t.Run("Rejects unknown parent, self-parent, and depth greater than 1", func(t *testing.T) {
+		_, err := subject(writeConfig(t, `
+state_dir = "/var/lib/ganclaw"
+
+[[agents]]
+name = "coo"
+workspace = "/srv/agents/coo"
+
+[[agents]]
+name = "sales"
+workspace = "/srv/agents/sales"
+parent = "coo"
+
+[[agents]]
+name = "nested"
+workspace = "/srv/agents/nested"
+parent = "sales"
+
+[[agents]]
+name = "orphan"
+workspace = "/srv/agents/orphan"
+parent = "missing"
+
+[[agents]]
+name = "loop"
+workspace = "/srv/agents/loop"
+parent = "loop"
+
+[[agents]]
+name = "cycle-a"
+workspace = "/srv/agents/cycle-a"
+parent = "cycle-b"
+
+[[agents]]
+name = "cycle-b"
+workspace = "/srv/agents/cycle-b"
+parent = "cycle-a"
+`))
+		assert.ErrorContains(t, err, `agent "nested": parent "sales" already has a parent (max tree depth is 1)`)
+		assert.ErrorContains(t, err, `agent "orphan": unknown parent "missing"`)
+		assert.ErrorContains(t, err, `agent "loop": cannot be its own parent`)
+		assert.ErrorContains(t, err, `agent "cycle-a": parent "cycle-b" already has a parent (max tree depth is 1)`)
+		assert.ErrorContains(t, err, `agent "cycle-b": parent "cycle-a" already has a parent (max tree depth is 1)`)
+	})
 }

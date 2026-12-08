@@ -56,6 +56,12 @@ type Channel struct {
 	Warm func(router.WarmRequest) bool
 	// ActiveRuns returns currently queued or running turns across the router. Optional.
 	ActiveRuns func() []router.ActiveRun
+	// TeamPulse returns an optional one-line status header prepended to user
+	// prompts for parent/COO agents. Optional.
+	TeamPulse func(context.Context, string) string
+	// OnParentReply is called asynchronously when a parent-dispatched directive
+	// finishes (both live and after restart recovery). Optional.
+	OnParentReply func(parent, report string, reply *store.AppMessage, res router.TurnResult)
 	// FilesDir holds uploaded files and copies of files agents send.
 	FilesDir string
 	Logger   *slog.Logger
@@ -74,6 +80,7 @@ type Channel struct {
 	mu        sync.Mutex
 	sendMu    sync.Mutex // serializes app inbox insertion and submission
 	state     map[string]AgentState
+	driveMode map[string]bool
 	codes     map[string]pairCode
 }
 
@@ -104,6 +111,7 @@ func (c *Channel) setup() {
 		c.pushSlots = make(chan struct{}, 16)
 		c.hub = newHub()
 		c.state = map[string]AgentState{}
+		c.driveMode = map[string]bool{}
 		c.codes = map[string]pairCode{}
 	})
 }
@@ -177,10 +185,27 @@ func (c *Channel) restoreInbox(ctx context.Context, entries []store.AppInboxEntr
 			}
 			files = append(files, file)
 		}
-		msg := c.Message(entry.Thread, prompt, "")
-		msg.Batch = true
-		if entry.DriveMode {
-			c.applyDriveSettings(entry.Thread, &msg)
+		msg, t := c.messageTurn(entry.Thread, prompt, "")
+		if entry.NotifyParent != "" {
+			// Parent-dispatched directives stay unbatched and keep their parent callback across restarts.
+			parent := entry.NotifyParent
+			report := entry.Thread
+			baseDone := msg.OnDone
+			msg.OnDone = func(res router.TurnResult) {
+				if baseDone != nil {
+					baseDone(res)
+				}
+				if c.OnParentReply != nil {
+					reply := t.finalMessage()
+					go c.OnParentReply(parent, report, reply, res)
+				}
+			}
+		} else {
+			msg.Batch = true
+			c.setDriveMode(entry.Thread, entry.DriveMode)
+			if entry.DriveMode {
+				c.applyDriveSettings(entry.Thread, &msg)
+			}
 		}
 		msg.AppInboxIDs = []int64{entry.ID}
 		if len(files) > 0 {
@@ -281,10 +306,43 @@ func (c *Channel) setState(agentName string, s AgentState) {
 	c.hub.publish(Event{Type: "agent", Agent: agentName, State: &s})
 }
 
+// PublishRead broadcasts a thread's current read state to every connected
+// client (e.g. after a parent/COO marks a report's messages read).
+func (c *Channel) PublishRead(ctx context.Context, thread string) {
+	c.setup()
+	state, err := c.Store.AppReadState(ctx, thread)
+	if err != nil {
+		c.log.Warn("load read state failed", "thread", thread, "err", err)
+		return
+	}
+	c.hub.publish(Event{Type: "read", Thread: thread, Read: &state})
+}
+
 func (c *Channel) agentState(agentName string) AgentState {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.state[agentName]
+}
+
+// AgentState returns the current live state of an agent's app thread.
+func (c *Channel) AgentState(agentName string) AgentState {
+	c.setup()
+	return c.agentState(agentName)
+}
+
+func (c *Channel) setDriveMode(agentName string, on bool) {
+	c.mu.Lock()
+	c.driveMode[agentName] = on
+	c.mu.Unlock()
+}
+
+// IsDriveMode reports whether the most recent user message in agentName's app
+// thread used Drive Mode.
+func (c *Channel) IsDriveMode(agentName string) bool {
+	c.setup()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.driveMode[agentName]
 }
 
 // Post adds a message to an agent's thread with no agent turn, e.g. a
@@ -315,6 +373,11 @@ func (c *Channel) PostMessage(ctx context.Context, m store.AppMessage) (store.Ap
 // job tags the reply as a scheduled job's run ("" for none). It is used for
 // messages from the phone and for API runs delivered to the app.
 func (c *Channel) Message(agentName, text, job string) router.Message {
+	msg, _ := c.messageTurn(agentName, text, job)
+	return msg
+}
+
+func (c *Channel) messageTurn(agentName, text, job string) (router.Message, *turn) {
 	c.setup()
 	t := &turn{c: c, agent: agentName, job: job}
 	runKind, runLabel := "app", ""
@@ -353,7 +416,17 @@ func (c *Channel) Message(agentName, text, job string) router.Message {
 			}
 			c.setState(agentName, state)
 		},
+	}, t
+}
+
+func (t *turn) finalMessage() *store.AppMessage {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.msg == nil {
+		return nil
 	}
+	cp := *t.msg
+	return &cp
 }
 
 // turn tracks the agent message one turn writes to.

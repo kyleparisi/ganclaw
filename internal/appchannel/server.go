@@ -412,6 +412,11 @@ func (c *Channel) handleSend(w http.ResponseWriter, r *http.Request) {
 
 	driveMode := req.Voice || req.DriveMode
 	prompt := req.Text
+	if !isBareSlashCommand(req.Text) && c.TeamPulse != nil {
+		if pulse := strings.TrimSpace(c.TeamPulse(ctx, n)); pulse != "" {
+			prompt = pulse + "\n\n" + prompt
+		}
+	}
 	if driveMode {
 		prompt = fmt.Sprintf(DriveWorkPrefix, n, "app:"+n) + prompt
 	}
@@ -458,8 +463,11 @@ func (c *Channel) handleSend(w http.ResponseWriter, r *http.Request) {
 
 	msg := c.Message(n, prompt, "")
 	msg.Batch = true
-	if driveMode && !isStop {
-		c.applyDriveSettings(n, &msg)
+	if !isStop {
+		c.setDriveMode(n, driveMode)
+		if driveMode {
+			c.applyDriveSettings(n, &msg)
+		}
 	}
 	if !isStop {
 		msg.AppInboxIDs = []int64{m.ID}
@@ -529,6 +537,101 @@ func containsFold(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+func isBareSlashCommand(text string) bool {
+	t := strings.TrimSpace(text)
+	return strings.HasPrefix(t, "/") && !strings.ContainsAny(t, " \n")
+}
+
+// Sentinel errors returned by SendFromParent.
+var (
+	ErrUnknownAgent   = errors.New("unknown agent")
+	ErrInvalidReplyTo = errors.New("reply_to is not a message in this thread")
+	ErrQueueFull      = errors.New("that thread has too many queued messages")
+)
+
+// ParentSendRequest dispatches a directive from a parent/COO agent into a
+// direct report's main app conversation.
+type ParentSendRequest struct {
+	Agent        string
+	Parent       string
+	Text         string
+	ReplyTo      int64
+	NotifyParent bool
+	// OnReply runs asynchronously once the report's turn finishes, overriding
+	// Channel.OnParentReply for this request when set.
+	OnReply func(reply *store.AppMessage, res router.TurnResult)
+}
+
+// SendFromParent posts a directive from a parent/COO agent directly into a
+// report's main app thread and queues its turn in that thread's conversation.
+func (c *Channel) SendFromParent(ctx context.Context, req ParentSendRequest) (store.AppMessage, error) {
+	c.setup()
+	if _, ok := c.Agents[req.Agent]; !ok {
+		return store.AppMessage{}, fmt.Errorf("%w: %q", ErrUnknownAgent, req.Agent)
+	}
+	text := strings.TrimSpace(req.Text)
+	if text == "" {
+		return store.AppMessage{}, errors.New("prompt is required")
+	}
+	prompt := fmt.Sprintf("[Instruction from %s on behalf of the user:]\n\n%s", req.Parent, text)
+	if req.ReplyTo != 0 {
+		orig, err := c.Store.AppMessage(ctx, req.ReplyTo)
+		if err != nil || orig.Thread != req.Agent {
+			return store.AppMessage{}, ErrInvalidReplyTo
+		}
+		prompt = withReply(orig, prompt)
+		if orig.Answer == "" && containsFold(orig.Actions, text) {
+			orig.Answer = text
+			if updated, err := c.Store.UpdateAppMessage(ctx, orig); err == nil {
+				c.publishMessage(updated)
+			}
+		}
+	}
+
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+
+	notifyParent := ""
+	if req.NotifyParent {
+		notifyParent = req.Parent
+	}
+	storedText := fmt.Sprintf("[Via %s] %s", req.Parent, text)
+	message := store.AppMessage{Thread: req.Agent, Role: store.RoleUser, Text: storedText, ReplyTo: req.ReplyTo}
+	m, err := c.Store.AddAppInboxParentMessage(ctx, message, prompt, notifyParent)
+	if err != nil {
+		return store.AppMessage{}, err
+	}
+	c.publishMessage(m)
+
+	msg, t := c.messageTurn(req.Agent, prompt, "")
+	msg.AppInboxIDs = []int64{m.ID}
+	baseDone := msg.OnDone
+	msg.OnDone = func(res router.TurnResult) {
+		if baseDone != nil {
+			baseDone(res)
+		}
+		reply := t.finalMessage()
+		if req.OnReply != nil {
+			go req.OnReply(reply, res)
+		} else if notifyParent != "" && c.OnParentReply != nil {
+			go c.OnParentReply(notifyParent, req.Agent, reply, res)
+		}
+	}
+	prev := c.agentState(req.Agent)
+	if !prev.Working {
+		c.setState(req.Agent, AgentState{Working: true, Detail: "Queued", Since: c.Now()})
+	}
+	if !c.Submit(msg) {
+		if err := c.Store.RemoveAppInbox(context.WithoutCancel(ctx), m.ID); err != nil {
+			c.log.Error("remove rejected parent inbox message", "err", err)
+			return store.AppMessage{}, fmt.Errorf("could not reject the queued message: %w", err)
+		}
+		c.setState(req.Agent, prev)
+		return store.AppMessage{}, ErrQueueFull
+	}
+	return m, nil
 }
 
 // handleStop and handleReset reuse the router's /stop and /new commands.

@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS app_inbox (
  thread TEXT NOT NULL,
  prompt TEXT NOT NULL,
  file_ids TEXT NOT NULL,
- drive_mode INTEGER NOT NULL DEFAULT 0
+ drive_mode INTEGER NOT NULL DEFAULT 0,
+ notify_parent TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS app_reads (
  thread TEXT PRIMARY KEY,
@@ -150,6 +151,9 @@ func (s *Store) initApp() error {
 		}
 	}
 	if err := s.ensureAppColumn("app_inbox", "drive_mode", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureAppColumn("app_inbox", "notify_parent", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	return nil

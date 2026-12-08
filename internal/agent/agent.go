@@ -21,8 +21,10 @@ type DriveSettings struct {
 }
 
 type Agent struct {
-	Name             string
-	Workspace        string
+	Name      string
+	Workspace string
+	// Parent optionally nests this agent under a manager/COO agent (max depth 1).
+	Parent           string
 	InstructionFiles []string
 	// Settings are per-agent provider options.
 	Settings provider.Settings
