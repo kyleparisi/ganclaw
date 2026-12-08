@@ -3,6 +3,27 @@ import SwiftUI
 struct DriveView: View {
     @Environment(AppStore.self) private var store
 
+    private enum ActiveSheet: Identifiable {
+        case transcript, agentPicker
+        var id: Self { self }
+    }
+
+    private var activeSheet: Binding<ActiveSheet?> {
+        Binding(
+            get: {
+                if store.state.drive.agentPickerPresented { return .agentPicker }
+                if store.state.drive.transcriptPresented { return .transcript }
+                return nil
+            },
+            set: { sheet in
+                if sheet == nil {
+                    if store.state.drive.agentPickerPresented { store.send(.driveAgentPicker(false)) }
+                    if store.state.drive.transcriptPresented { store.send(.driveTranscript(false)) }
+                }
+            }
+        )
+    }
+
     var body: some View {
         GeometryReader { geo in
             content(compact: geo.size.height < 760)
@@ -16,15 +37,23 @@ struct DriveView: View {
         }
         .background(Theme.Drive.ground.ignoresSafeArea())
         .preferredColorScheme(.dark)
-        .sheet(isPresented: Binding(get: { store.state.drive.transcriptPresented }, set: { store.send(.driveTranscript($0)) })) {
-            DriveTranscriptView()
-                .environment(store)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                .preferredColorScheme(.dark)
-                #if os(macOS)
-                .frame(minWidth: 420, minHeight: 420)
-                #endif
+        .sheet(item: activeSheet) { sheet in
+            Group {
+                switch sheet {
+                case .transcript:
+                    DriveTranscriptView()
+                        .presentationDetents([.medium, .large])
+                case .agentPicker:
+                    DriveAgentPickerView()
+                        .presentationDetents([.large])
+                }
+            }
+            .environment(store)
+            .presentationDragIndicator(.visible)
+            .preferredColorScheme(.dark)
+            #if os(macOS)
+            .frame(minWidth: 420, minHeight: 420)
+            #endif
         }
     }
 
@@ -81,31 +110,40 @@ struct DriveView: View {
     }
 
     private func header(_ d: DriveState) -> some View {
-        HStack {
-            Menu {
-                ForEach(store.state.sortedAgents) { a in
-                    Button(Theme.displayName(a.name)) {
-                        store.selectDriveAgent(a.name)
-                    }
-                }
-            } label: {
+        let otherUnread = store.state.driveOtherUnreadCount
+        let otherUnreadBadge = AgentSummary.unreadBadgeText(otherUnread)
+        return HStack(spacing: 8) {
+            CButton("drive.agent") { store.send(.driveAgentPicker(true)) } label: {
                 HStack(spacing: 10) {
                     Text(Theme.initials(d.agent ?? "?"))
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(Theme.Drive.avatarFg)
                         .frame(width: 32, height: 32)
                         .background(Theme.Drive.avatarBg, in: RoundedRectangle(cornerRadius: 10))
-                    Text(Theme.displayName(d.agent ?? "Pick an agent")).font(.system(size: 16, weight: .semibold))
+                    Text(Theme.displayName(d.agent ?? "Pick an agent"))
+                        .font(.system(size: 16, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if let badge = otherUnreadBadge {
+                        Text(badge)
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Theme.blue, in: Capsule())
+                            .fixedSize()
+                            .control("drive.agent.unread", label: badge)
+                    }
                     Image(systemName: "chevron.down").font(.system(size: 13, weight: .semibold))
                 }
-                .padding(.leading, 8).padding(.trailing, 16).frame(height: 48)
+                .padding(.leading, 8).padding(.trailing, 14).frame(height: 48)
                 .background(Theme.Drive.surface, in: Capsule())
-                .overlay(Capsule().stroke(Theme.Drive.line))
+                .overlay(Capsule().stroke(otherUnread > 0 ? Theme.blue.opacity(0.6) : Theme.Drive.line))
                 .foregroundStyle(Theme.Drive.fg)
             }
-            .accessibilityLabel("Agent: \(d.agent ?? "none")")
-            .control("drive.agent")
-            Spacer()
+            .buttonStyle(.plain)
+            .accessibilityLabel(agentAccessibilityLabel(d.agent, otherUnread: otherUnread))
+            Spacer(minLength: 4)
             CButton("drive.short") { store.send(.driveShortAnswers(!d.shortAnswers)) } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "text.alignleft").font(.system(size: 13, weight: .semibold))
@@ -115,9 +153,16 @@ struct DriveView: View {
                 .background(d.shortAnswers ? Theme.Drive.chip : Theme.Drive.surface, in: Capsule())
                 .foregroundStyle(d.shortAnswers ? Theme.amber : Theme.Drive.muted)
             }
+            .fixedSize()
             .buttonStyle(.plain)
             .accessibilityAddTraits(d.shortAnswers ? .isSelected : [])
         }
+    }
+
+    private func agentAccessibilityLabel(_ agent: String?, otherUnread: Int) -> String {
+        let base = "Agent: \(agent ?? "none")"
+        guard otherUnread > 0 else { return base }
+        return "\(base), \(otherUnread) unread in other agents"
     }
 
     private func transcript(_ d: DriveState) -> some View {
@@ -210,6 +255,150 @@ struct DriveView: View {
         guard d.phase == .speaking else { return "Always listening · just talk" }
         // Recognition pauses while TTS speaks so the mic doesn't hear replies.
         return "Your turn when it's done · tap Stop to skip"
+    }
+}
+
+/// Car-friendly dark agent switcher sheet for Drive Mode, surfacing agents
+/// with unread messages at the top so the user can swap quickly.
+struct DriveAgentPickerView: View {
+    @Environment(AppStore.self) private var store
+
+    var body: some View {
+        let agents = store.state.driveSelectorAgents
+        let unreadAgents = agents.filter { $0.unread > 0 }
+        let readAgents = agents.filter { $0.unread == 0 }
+        let selected = store.state.drive.agent
+        let showSections = !unreadAgents.isEmpty && !readAgents.isEmpty
+
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if agents.isEmpty {
+                        Text("No agents configured.")
+                            .font(.system(size: 15))
+                            .foregroundStyle(Theme.Drive.muted)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 32)
+                    } else if showSections {
+                        sectionHeader("Unread")
+                        ForEach(unreadAgents) { agent in
+                            row(agent, selected: agent.name == selected)
+                        }
+                        sectionHeader("Other agents")
+                            .padding(.top, 8)
+                        ForEach(readAgents) { agent in
+                            row(agent, selected: agent.name == selected)
+                        }
+                    } else {
+                        ForEach(agents) { agent in
+                            row(agent, selected: agent.name == selected)
+                        }
+                    }
+                }
+                .padding(20)
+            }
+            .background(Theme.Drive.ground)
+            .navigationTitle("Switch agent")
+            .inlineNavigationBar()
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    CButton("drive.agentPicker.done", title: "Done") {
+                        store.send(.driveAgentPicker(false))
+                    }
+                    .frame(minWidth: 44, minHeight: 44)
+                }
+            }
+        }
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title.uppercased())
+            .font(.system(size: 12, weight: .semibold))
+            .tracking(0.8)
+            .foregroundStyle(Theme.Drive.muted)
+            .padding(.leading, 4)
+    }
+
+    private func row(_ agent: AgentSummary, selected: Bool) -> some View {
+        let badge = AgentSummary.unreadBadgeText(agent.unread)
+        return CButton("drive.agent.option.\(agent.name)") {
+            if selected {
+                store.send(.driveAgentPicker(false))
+            } else {
+                store.selectDriveAgent(agent.name)
+            }
+        } label: {
+            HStack(spacing: 12) {
+                Text(Theme.initials(agent.name))
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(Theme.Drive.avatarFg)
+                    .frame(width: 40, height: 40)
+                    .background(Theme.Drive.avatarBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(Theme.displayName(agent.name))
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(Theme.Drive.fg)
+                        .lineLimit(1)
+                    Text(preview(for: agent))
+                        .font(.system(size: 14))
+                        .foregroundStyle(agent.state.working ? Theme.amber : Theme.Drive.muted)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                if let badge {
+                    Text(badge)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Theme.blue, in: Capsule())
+                        .fixedSize()
+                        .accessibilityLabel(agent.unread == 1 ? "1 unread message" : "\(agent.unread) unread messages")
+                        .control("drive.agent.unread.\(agent.name)", label: badge)
+                }
+
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(Theme.amber)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(minHeight: 64)
+            .background(Theme.Drive.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(
+                        selected ? Theme.amber.opacity(0.75) : (badge != nil ? Theme.blue.opacity(0.45) : Theme.Drive.line),
+                        lineWidth: selected ? 1.5 : 1
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func preview(for agent: AgentSummary) -> String {
+        if agent.state.working {
+            let streaming = store.state.thread(agent.name).streaming
+            if let id = streaming.keys.max(), let text = streaming[id], !text.isEmpty {
+                return text.replacingOccurrences(of: "\n", with: " ")
+            }
+            return agent.state.detail ?? "Working…"
+        }
+        guard let last = agent.lastMessage else { return "No messages yet" }
+        if last.text.isEmpty, !last.files.isEmpty {
+            return last.files.count == 1 ? "Sent \(last.files[0].name)" : "Sent \(last.files.count) files"
+        }
+        let cleaned = last.text.replacingOccurrences(of: "\n", with: " ")
+        return (last.role == .user ? "You: " : "") + cleaned
     }
 }
 
