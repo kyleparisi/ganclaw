@@ -426,8 +426,16 @@ final class AppStore {
 
     // MARK: Loading
 
+    /// Checks whether the live event stream is still responsive (e.g. on wake)
+    /// without firing a duplicate HTTP refresh while the network may still be settling.
+    func verifyEventStream() {
+        guard client != nil else { return }
+        events.verifyConnection()
+    }
+
     func refresh() async {
         guard let client else { return }
+        events.verifyConnection()
         let runsGen = runsEventGeneration
         let prefsGen = parentPrefsGeneration
         do {
@@ -476,7 +484,23 @@ final class AppStore {
             let request = Task { try await client.messages(agent: agent) }
             let page = try await request.value
             guard threadLoadGeneration[agent] == generation else { return }
+            let wasWorking = state.agent(agent)?.state.working ?? false
             send(.threadLoaded(agent, page.messages, page.state))
+            if wasWorking && !page.state.working {
+                // Local state thought this thread was still working, so the
+                // live stream likely missed its completion. Probe the socket
+                // and reconcile active runs so the Running badge clears too.
+                events.verifyConnection()
+                let runsGen = runsEventGeneration
+                Task {
+                    if let runs = try? await client.activeRuns(),
+                       self.client?.baseURL == client.baseURL,
+                       self.client?.token == client.token,
+                       self.runsEventGeneration == runsGen {
+                        self.send(.activeRunsLoaded(runs))
+                    }
+                }
+            }
         } catch {
             guard threadLoadGeneration[agent] == generation else { return }
             send(.threadFailed(agent, describe(error)))
@@ -558,6 +582,7 @@ final class AppStore {
         do {
             let m = try await client.send(agent: agent, text: text, fileIDs: fileIDs, replyTo: replyTo, voice: voice, driveMode: driveMode)
             send(.sent(m))
+            events.verifyConnection()
             return m
         } catch {
             send(.sending(agent, false))
