@@ -32,6 +32,10 @@ struct GanclawMacApp: App {
                         await store.refresh()
                     }
                 }
+                .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+                    guard store.state.connection != .unpaired else { return }
+                    store.verifyEventStream()
+                }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active, store.state.connection != .unpaired {
                         Task {
