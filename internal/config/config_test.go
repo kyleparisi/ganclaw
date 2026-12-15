@@ -639,4 +639,18 @@ parent = "cycle-a"
 		assert.ErrorContains(t, err, `agent "cycle-a": parent "cycle-b" already has a parent (max tree depth is 1)`)
 		assert.ErrorContains(t, err, `agent "cycle-b": parent "cycle-a" already has a parent (max tree depth is 1)`)
 	})
+
+	t.Run("Validates optional timezone and falls back to Local when omitted", func(t *testing.T) {
+		cfg, err := subject(writeConfig(t, "timezone = \"America/New_York\"\n"+validConfig))
+		require.NoError(t, err)
+		assert.Equal(t, "America/New_York", cfg.Timezone)
+		assert.Equal(t, "America/New_York", cfg.Location().String())
+
+		def, err := subject(writeConfig(t, validConfig))
+		require.NoError(t, err)
+		assert.Equal(t, time.Local, def.Location())
+
+		_, err = subject(writeConfig(t, "timezone = \"Mars/Olympus\"\n"+validConfig))
+		assert.ErrorContains(t, err, `timezone "Mars/Olympus"`)
+	})
 }

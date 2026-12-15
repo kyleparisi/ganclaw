@@ -232,7 +232,7 @@ func NewServer(d Deps, version string) *mcp.Server {
 		out.Items, err = d.OpenItems(ctx, in.Done)
 		return nil, out, err
 	})
-	mcp.AddTool(s, &mcp.Tool{Name: "save_open_item", Description: "Create or update a persistent next step. Use state todo, waiting, or done; waiting requires waiting_on. Optional agent links its conversation; follow_up is YYYY-MM-DD, a displayed date, not an automatic reminder. Omit id to create (title required). To update, pass id plus only the fields to change: omitted fields keep their current values and an empty string clears one. Track concrete user actions and external dependencies; list first and keep existing items current rather than creating duplicates."}, func(ctx context.Context, _ *mcp.CallToolRequest, in SaveOpenItemIn) (*mcp.CallToolResult, store.OpenItem, error) {
+	mcp.AddTool(s, &mcp.Tool{Name: "save_open_item", Description: "Create or update a persistent next step. Use state todo, waiting, or done; waiting requires waiting_on. Optional agent links its conversation; setting follow_up (YYYY-MM-DD) with agent automatically schedules a 09:00 local reminder when the date is in the future and a delivery target is available (marking done, deleting, or clearing follow_up cancels it). Omit id to create (title required). To update, pass id plus only the fields to change: omitted fields keep their current values and an empty string clears one. Track concrete user actions and external dependencies; list first and keep existing items current rather than creating duplicates."}, func(ctx context.Context, _ *mcp.CallToolRequest, in SaveOpenItemIn) (*mcp.CallToolResult, store.OpenItem, error) {
 		if d.SaveOpenItem == nil || d.OpenItem == nil {
 			return nil, store.OpenItem{}, errors.New("open items unavailable")
 		}
@@ -249,27 +249,40 @@ func NewServer(d Deps, version string) *mcp.Server {
 	})
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "schedule_followup",
-		Description: "Schedule a one-shot delayed checkback that wakes an agent after a delay and delivers its reply to a chat. Use this when waiting on external work (CI runs, builds, deploys, TestFlight) instead of holding a turn open or ending without a wakeup. Defaults to quiet=true so a check that finds work still in progress can schedule another follow-up and reply NO_REPLY without notifying the user.",
+		Description: "Schedule a one-shot delayed checkback or proactive reminder that wakes an agent and delivers its reply to a chat. Use this both when waiting on external work (CI runs, builds, deploys, TestFlight) AND proactively when a conversation implies a future commitment, deadline, or waiting-on check—without waiting for the user to ask. Provide either delay (30s to 180d) or at (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DDTHH:MM, or RFC3339 in local time), not both. Defaults to quiet=true so a wakeup that finds work still in progress or already resolved can reschedule/close and reply NO_REPLY without pinging the user.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ScheduleFollowupIn) (*mcp.CallToolResult, store.Followup, error) {
 		if d.ScheduleFollowup == nil {
 			return nil, store.Followup{}, errors.New("follow-ups unavailable")
 		}
-		if in.Agent == "" || in.To == "" || in.Prompt == "" || in.Delay == "" {
-			return nil, store.Followup{}, errors.New("agent, to, prompt, and delay are required")
+		delayStr := strings.TrimSpace(in.Delay)
+		atStr := strings.TrimSpace(in.At)
+		if in.Agent == "" || in.To == "" || in.Prompt == "" {
+			return nil, store.Followup{}, errors.New("agent, to, and prompt are required")
 		}
-		delay, err := followup.ParseDelay(in.Delay)
-		if err != nil {
-			return nil, store.Followup{}, err
+		if delayStr == "" && atStr == "" {
+			return nil, store.Followup{}, errors.New("delay or at is required")
 		}
-		out, err := d.ScheduleFollowup(ctx, api.FollowupRequest{
-			Agent:        in.Agent,
-			To:           in.To,
-			Via:          in.Via,
-			Session:      in.Session,
-			Prompt:       in.Prompt,
-			DelaySeconds: int(delay.Seconds()),
-			Quiet:        in.Quiet,
-		})
+		if delayStr != "" && atStr != "" {
+			return nil, store.Followup{}, errors.New("specify either delay or at, not both")
+		}
+		req := api.FollowupRequest{
+			Agent:   in.Agent,
+			To:      in.To,
+			Via:     in.Via,
+			Session: in.Session,
+			Prompt:  in.Prompt,
+			Quiet:   in.Quiet,
+		}
+		if delayStr != "" {
+			delay, err := followup.ParseDelay(delayStr)
+			if err != nil {
+				return nil, store.Followup{}, err
+			}
+			req.DelaySeconds = int(delay.Seconds())
+		} else {
+			req.At = atStr
+		}
+		out, err := d.ScheduleFollowup(ctx, req)
 		return nil, out, err
 	})
 	mcp.AddTool(s, &mcp.Tool{
@@ -441,8 +454,9 @@ type ScheduleFollowupIn struct {
 	To      string `json:"to" jsonschema:"recipient chat: a contact name such as alex, app:<agent>, or telegram:<bot>:<chat>"`
 	Via     string `json:"via,omitempty" jsonschema:"bot override when addressing a contact"`
 	Session string `json:"session,omitempty" jsonschema:"optional separate named session; leave empty to continue the destination chat's conversation"`
-	Delay   string `json:"delay" jsonschema:"how long to wait before checking back, e.g. 30s, 2m, 1h, 2d (between 30s and 7d)"`
-	Prompt  string `json:"prompt" jsonschema:"what to check and report when waking up; include IDs, repo, and context"`
+	Delay   string `json:"delay,omitempty" jsonschema:"relative wait before waking up, e.g. 30s, 2m, 1h, 14d (between 30s and 180d); mutually exclusive with at"`
+	At      string `json:"at,omitempty" jsonschema:"wall-clock time in local timezone or RFC3339, e.g. 2026-12-20 (defaults to 09:00), 2026-12-20 14:30, 2026-12-20T14:30, or 2026-12-20T09:00:00-05:00 (between 30s and 180d from now); mutually exclusive with delay"`
+	Prompt  string `json:"prompt" jsonschema:"what to check or remind the user about when waking up; include IDs, repo, and context"`
 	Quiet   *bool  `json:"quiet,omitempty" jsonschema:"suppress NO_REPLY answers and typing/streaming; defaults to true"`
 }
 

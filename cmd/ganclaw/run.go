@@ -20,6 +20,7 @@ import (
 	"github.com/kyleparisi/ganclaw/internal/config"
 	"github.com/kyleparisi/ganclaw/internal/followup"
 	"github.com/kyleparisi/ganclaw/internal/gateway"
+	"github.com/kyleparisi/ganclaw/internal/openitems"
 	"github.com/kyleparisi/ganclaw/internal/procexec"
 	"github.com/kyleparisi/ganclaw/internal/provider"
 	"github.com/kyleparisi/ganclaw/internal/provider/antigravity"
@@ -164,6 +165,7 @@ func cmdServe(ctx context.Context, args []string) (result error) {
 		log.Info("voice transcription enabled", "model", filepath.Base(tc.Model))
 	}
 
+	loc := cfg.Location()
 	r := router.New(ctx, router.Config{
 		Agents:      agents,
 		Store:       st,
@@ -172,6 +174,7 @@ func cmdServe(ctx context.Context, args []string) (result error) {
 		Status:      chain.Status,
 		Transcribe:  transcriber,
 		TurnTimeout: cfg.TurnTimeout.Duration,
+		Timezone:    strings.TrimSpace(cfg.Timezone),
 		Logger:      log,
 	})
 
@@ -245,15 +248,50 @@ func cmdServe(ctx context.Context, args []string) (result error) {
 		app.TeamPulse = gw.TeamPulse
 		app.OnParentReply = gw.NotifyParentOfReportReply
 	}
+	resolver := api.Resolver{Contacts: cfg.Contacts, Bots: botNames}.Resolve
+	reminderTarget := func(agentName string) string {
+		if _, ok := agents[agentName]; !ok {
+			return ""
+		}
+		if app != nil {
+			return "app:" + agentName
+		}
+		if len(cfg.Contacts) == 1 {
+			if target, err := resolver(cfg.Contacts[0].Name, gw.AgentBot(agentName)); err == nil {
+				return target.String()
+			}
+		}
+		return ""
+	}
 	sched := followup.New(followup.Config{
-		Store:    st,
-		Validate: gw.CheckFollowupTarget,
-		RunTurn:  gw.RunFollowup,
-		Notify:   gw.NotifyFollowup,
-		Logger:   log,
+		Store:          st,
+		Validate:       gw.CheckFollowupTarget,
+		RunTurn:        gw.RunFollowup,
+		Notify:         gw.NotifyFollowup,
+		Location:       loc,
+		OpenItemTarget: reminderTarget,
+		Logger:         log,
 	})
 	if err := sched.Interrupt(ctx); err != nil {
 		return err
+	}
+	openItemHooks := openitems.Hooks{
+		OnSave: func(hctx context.Context, item store.OpenItem) {
+			if err := sched.SyncOpenItem(hctx, item, reminderTarget(item.Agent)); err != nil {
+				log.Warn("sync open item reminder", "open_item", item.ID, "agent", item.Agent, "err", err)
+			}
+		},
+		OnDelete: func(hctx context.Context, id string) {
+			if err := sched.CancelOpenItem(hctx, id); err != nil {
+				log.Warn("cancel open item reminder", "open_item", id, "err", err)
+			}
+		},
+	}
+	if app != nil {
+		app.OpenItemHooks = openItemHooks
+	}
+	if err := sched.SyncAllOpenItems(ctx, reminderTarget); err != nil {
+		log.Warn("initial open item reminder sync failed", "err", err)
 	}
 	wg.Add(1)
 	go func() {
@@ -261,7 +299,7 @@ func cmdServe(ctx context.Context, args []string) (result error) {
 		sched.Run(ctx)
 	}()
 	apiSrv := &api.Server{
-		Resolve:  api.Resolver{Contacts: cfg.Contacts, Bots: botNames}.Resolve,
+		Resolve:  resolver,
 		Send:     gw.Send,
 		SendJob:  gw.SendJob,
 		Run:      gw.Run,
@@ -270,17 +308,28 @@ func cmdServe(ctx context.Context, args []string) (result error) {
 		Agents:   gw.ListAgents(contactNames(cfg.Contacts)),
 		Health:   gw.Health(version, chain.Status, monitorProbes(cfg), nil),
 		ScheduleFollowup: func(ctx context.Context, req api.FollowupRequest, target api.Target) (store.Followup, error) {
-			delay, err := followup.ValidateDelaySeconds(req.DelaySeconds)
-			if err != nil {
-				return store.Followup{}, err
-			}
-			return sched.Schedule(ctx, store.Followup{
+			f := store.Followup{
 				Agent:   req.Agent,
 				To:      target.String(),
 				Session: req.Session,
 				Prompt:  req.Prompt,
 				Quiet:   req.Quiet == nil || *req.Quiet,
-			}, delay)
+			}
+			if req.At != "" {
+				dueAt, err := time.Parse(time.RFC3339Nano, req.At)
+				if err != nil {
+					dueAt, err = followup.ParseAt(req.At, time.Now(), loc)
+					if err != nil {
+						return store.Followup{}, err
+					}
+				}
+				return sched.ScheduleAt(ctx, f, dueAt)
+			}
+			delay, err := followup.ValidateDelaySeconds(req.DelaySeconds)
+			if err != nil {
+				return store.Followup{}, err
+			}
+			return sched.Schedule(ctx, f, delay)
 		},
 		Followups:        st.ListFollowups,
 		CancelFollowup:   st.CancelFollowup,
@@ -289,6 +338,8 @@ func cmdServe(ctx context.Context, args []string) (result error) {
 		MarkReportRead:   gw.MarkReportRead,
 		SetReportIgnored: gw.SetReportIgnored,
 		Store:            st,
+		OpenItemHooks:    openItemHooks,
+		Location:         loc,
 		Logger:           log,
 	}
 	if app != nil {

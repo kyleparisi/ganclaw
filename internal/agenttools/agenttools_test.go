@@ -424,6 +424,16 @@ func TestFollowupTools(t *testing.T) {
 		require.NotNil(t, gotReq.Quiet)
 		assert.False(t, *gotReq.Quiet)
 
+		_, isErr = call(t, cs, "schedule_followup", map[string]any{
+			"agent":  "support",
+			"to":     "app:support",
+			"at":     "2026-12-20 09:00",
+			"prompt": "Nudge on proposal",
+		})
+		assert.False(t, isErr)
+		assert.Equal(t, "2026-12-20 09:00", gotReq.At)
+		assert.Zero(t, gotReq.DelaySeconds)
+
 		listed, isErr := call(t, cs, "list_followups", map[string]any{"agent": "support", "all": true})
 		assert.False(t, isErr)
 		assert.Len(t, listed["followups"], 1)
@@ -448,10 +458,14 @@ func TestFollowupTools(t *testing.T) {
 		_, isErr1 := call(t, cs, "schedule_followup", map[string]any{"agent": "support", "to": "app:support", "delay": "2s", "prompt": "too soon"})
 		_, isErr2 := call(t, cs, "schedule_followup", map[string]any{"agent": "support", "to": "app:support", "delay": "1m", "prompt": ""})
 		_, isErr3 := call(t, cs, "cancel_followup", map[string]any{"id": ""})
+		_, isErr4 := call(t, cs, "schedule_followup", map[string]any{"agent": "support", "to": "app:support", "delay": "1m", "at": "2026-12-20", "prompt": "both"})
+		_, isErr5 := call(t, cs, "schedule_followup", map[string]any{"agent": "support", "to": "app:support", "prompt": "neither"})
 
 		assert.True(t, isErr1)
 		assert.True(t, isErr2)
 		assert.True(t, isErr3)
+		assert.True(t, isErr4)
+		assert.True(t, isErr5)
 	})
 }
 

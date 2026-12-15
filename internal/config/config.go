@@ -21,6 +21,10 @@ import (
 
 type Config struct {
 	LogLevel string `toml:"log_level"`
+	// Timezone is an optional IANA timezone name (e.g. "America/New_York")
+	// used for wall-clock reminders and open-item follow_up dates; defaults
+	// to the server's local timezone.
+	Timezone string `toml:"timezone"`
 	// StateDir holds ganclaw's SQLite database.
 	StateDir string `toml:"state_dir"`
 	// Providers is the fallback order, e.g. ["codex", "claude"].
@@ -378,6 +382,11 @@ func (c *Config) Validate() error {
 	if c.StateDir == "" {
 		errs = append(errs, errors.New("state_dir is required"))
 	}
+	if tz := strings.TrimSpace(c.Timezone); tz != "" {
+		if _, err := time.LoadLocation(tz); err != nil {
+			errs = append(errs, fmt.Errorf("timezone %q: %w", tz, err))
+		}
+	}
 	for _, p := range c.Providers {
 		if !validProvider(p) {
 			errs = append(errs, fmt.Errorf("providers: unknown provider %q", p))
@@ -617,6 +626,16 @@ func (c *Config) Agent(name string) (Agent, bool) {
 		return Agent{}, false
 	}
 	return c.Agents[i], true
+}
+
+// Location returns the configured timezone, or time.Local when unset.
+func (c *Config) Location() *time.Location {
+	if tz := strings.TrimSpace(c.Timezone); tz != "" {
+		if loc, err := time.LoadLocation(tz); err == nil {
+			return loc
+		}
+	}
+	return time.Local
 }
 
 // Token reads the bot token from its environment variable.

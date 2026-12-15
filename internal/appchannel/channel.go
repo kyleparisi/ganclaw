@@ -25,6 +25,7 @@ import (
 	"github.com/kyleparisi/ganclaw/internal/agent"
 	"github.com/kyleparisi/ganclaw/internal/attachments"
 	"github.com/kyleparisi/ganclaw/internal/logx"
+	"github.com/kyleparisi/ganclaw/internal/openitems"
 	"github.com/kyleparisi/ganclaw/internal/provider"
 	"github.com/kyleparisi/ganclaw/internal/router"
 	"github.com/kyleparisi/ganclaw/internal/store"
@@ -62,6 +63,8 @@ type Channel struct {
 	// OnParentReply is called asynchronously when a parent-dispatched directive
 	// finishes (both live and after restart recovery). Optional.
 	OnParentReply func(parent, report string, reply *store.AppMessage, res router.TurnResult)
+	// OpenItemHooks runs after open items are saved or deleted from the app API.
+	OpenItemHooks openitems.Hooks
 	// FilesDir holds uploaded files and copies of files agents send.
 	FilesDir string
 	Logger   *slog.Logger
