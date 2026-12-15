@@ -57,7 +57,7 @@ func (c *Channel) Handler(version string) http.Handler {
 	auth.HandleFunc("POST /app/v1/threads/{agent}/warm", c.handleWarm)
 	auth.HandleFunc("POST /app/v1/threads/{agent}/files", c.handleUpload)
 	auth.HandleFunc("GET /app/v1/files/{id}", c.handleFile)
-	openitems.Register(auth, "/app/v1/open-items", c.Store)
+	openitems.RegisterWithHooks(auth, "/app/v1/open-items", c.Store, c.OpenItemHooks)
 	auth.HandleFunc("GET /app/v1/runs", c.handleRuns)
 	auth.HandleFunc("GET /app/v1/tasks", c.handleTasks)
 	auth.HandleFunc("GET /app/v1/tasks/{task}/messages", c.handleTaskMessages)

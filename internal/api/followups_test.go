@@ -141,4 +141,49 @@ func TestFollowupsAPI(t *testing.T) {
 		require.ErrorAs(t, err, &ae)
 		assert.Equal(t, CodeUnavailable, ae.Code)
 	})
+
+	t.Run("Accepts wall-clock at timestamps, normalizes to UTC, and rejects mutually exclusive or missing timing", func(t *testing.T) {
+		ny, err := time.LoadLocation("America/New_York")
+		require.NoError(t, err)
+		curNow := time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC) // 08:00 EST
+		var gotReq FollowupRequest
+		client := subject(t, &Server{
+			Store:    store.NewTestStore(t),
+			Location: ny,
+			Now:      func() time.Time { return curNow },
+			Resolve:  Resolver{Bots: []string{"support"}}.Resolve,
+			ScheduleFollowup: func(ctx context.Context, req FollowupRequest, target Target) (store.Followup, error) {
+				gotReq = req
+				dueAt, err := time.Parse(time.RFC3339Nano, req.At)
+				require.NoError(t, err)
+				return store.Followup{ID: "f-at", Agent: req.Agent, To: target.String(), Prompt: req.Prompt, DueAt: dueAt, State: store.FollowupPending}, nil
+			},
+		})
+		ctx := context.Background()
+
+		created, err := client.ScheduleFollowup(ctx, FollowupRequest{Agent: "support", To: "app:support", Prompt: "Follow up on quote", At: "2026-12-20", IdempotencyKey: "at-quote"})
+		require.NoError(t, err)
+		assert.Equal(t, time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC), created.DueAt)
+		assert.Equal(t, "2026-12-20T14:00:00Z", gotReq.At)
+
+		// Retrying an idempotent request after the target time has passed still replays the stored response.
+		curNow = time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC)
+		replayed, err := client.ScheduleFollowup(ctx, FollowupRequest{Agent: "support", To: "app:support", Prompt: "Follow up on quote", At: "2026-12-20", IdempotencyKey: "at-quote"})
+		require.NoError(t, err)
+		assert.Equal(t, created.ID, replayed.ID)
+		curNow = time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC)
+
+		var ae *Error
+		_, err = client.ScheduleFollowup(ctx, FollowupRequest{Agent: "support", To: "app:support", Prompt: "both", DelaySeconds: 60, At: "2026-12-20"})
+		require.ErrorAs(t, err, &ae)
+		assert.Equal(t, CodeBadRequest, ae.Code)
+
+		_, err = client.ScheduleFollowup(ctx, FollowupRequest{Agent: "support", To: "app:support", Prompt: "neither"})
+		require.ErrorAs(t, err, &ae)
+		assert.Equal(t, CodeBadRequest, ae.Code)
+
+		_, err = client.ScheduleFollowup(ctx, FollowupRequest{Agent: "support", To: "app:support", Prompt: "bad", At: "next friday"})
+		require.ErrorAs(t, err, &ae)
+		assert.Equal(t, CodeBadRequest, ae.Code)
+	})
 }

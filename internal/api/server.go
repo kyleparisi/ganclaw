@@ -60,7 +60,12 @@ type Server struct {
 	MarkReportRead   func(ctx context.Context, agent string, throughMessageID int64) (store.AppReadState, error)
 	SetReportIgnored func(ctx context.Context, agent string, ignored bool) (ReportIgnoredResponse, error)
 	// Store holds idempotency keys. Optional; without it keys are ignored.
-	Store  *store.Store
+	Store         *store.Store
+	OpenItemHooks openitems.Hooks
+	// Location resolves wall-clock "at" follow-up timestamps; defaults to time.Local.
+	Location *time.Location
+	// Now defaults to time.Now.
+	Now    func() time.Time
 	Logger *slog.Logger
 }
 
@@ -75,7 +80,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/send", s.handleSend)
 	mux.HandleFunc("POST /v1/run", s.handleRun)
 	mux.HandleFunc("GET /v1/status", s.handleStatus)
-	openitems.Register(mux, "/v1/open-items", s.Store)
+	openitems.RegisterWithHooks(mux, "/v1/open-items", s.Store, s.OpenItemHooks)
 	mux.HandleFunc("GET /v1/tasks", s.handleTasks)
 	mux.HandleFunc("GET /v1/tasks/{id}", s.handleTasks)
 	mux.HandleFunc("GET /v1/messages", s.handleMessages)
@@ -483,6 +488,7 @@ func (s *Server) handleScheduleFollowup(w http.ResponseWriter, r *http.Request) 
 	req.Via = strings.TrimSpace(req.Via)
 	req.Session = strings.TrimSpace(req.Session)
 	req.Prompt = strings.TrimSpace(req.Prompt)
+	req.At = strings.TrimSpace(req.At)
 	switch {
 	case req.Agent == "":
 		writeErr(w, Errorf(CodeBadRequest, "agent is required"))
@@ -493,9 +499,11 @@ func (s *Server) handleScheduleFollowup(w http.ResponseWriter, r *http.Request) 
 	case req.Prompt == "":
 		writeErr(w, Errorf(CodeBadRequest, "prompt is required"))
 		return
-	}
-	if _, err := followup.ValidateDelaySeconds(req.DelaySeconds); err != nil {
-		writeErr(w, Errorf(CodeBadRequest, "%s", err.Error()))
+	case req.At != "" && req.DelaySeconds != 0:
+		writeErr(w, Errorf(CodeBadRequest, "specify either delay_seconds or at, not both"))
+		return
+	case req.At == "" && req.DelaySeconds == 0:
+		writeErr(w, Errorf(CodeBadRequest, "delay_seconds or at is required"))
 		return
 	}
 	if req.Quiet == nil {
@@ -503,6 +511,19 @@ func (s *Server) handleScheduleFollowup(w http.ResponseWriter, r *http.Request) 
 		req.Quiet = &quiet
 	}
 	s.idempotent(w, r, req.IdempotencyKey, func() (any, error) {
+		if req.At != "" {
+			nowFn := s.Now
+			if nowFn == nil {
+				nowFn = time.Now
+			}
+			dueAt, err := followup.ParseAt(req.At, nowFn(), s.Location)
+			if err != nil {
+				return nil, Errorf(CodeBadRequest, "%s", err.Error())
+			}
+			req.At = dueAt.UTC().Format(time.RFC3339Nano)
+		} else if _, err := followup.ValidateDelaySeconds(req.DelaySeconds); err != nil {
+			return nil, Errorf(CodeBadRequest, "%s", err.Error())
+		}
 		via := req.Via
 		if _, raw := ParseAddress(req.To); !raw && via == "" && s.AgentBot != nil {
 			via = s.AgentBot(req.Agent)
@@ -559,7 +580,7 @@ func mapFollowupErr(err error) error {
 		return ae
 	}
 	switch {
-	case errors.Is(err, store.ErrInvalidFollowup), errors.Is(err, followup.ErrInvalidDelay):
+	case errors.Is(err, store.ErrInvalidFollowup), errors.Is(err, followup.ErrInvalidDelay), errors.Is(err, followup.ErrInvalidAt):
 		return Errorf(CodeBadRequest, "%s", err.Error())
 	case errors.Is(err, store.ErrTooManyFollowups), errors.Is(err, store.ErrFollowupRateLimit):
 		return Errorf(CodeBusy, "%s", err.Error())

@@ -40,10 +40,12 @@ type Followup struct {
 	Agent      string     `json:"agent"`
 	To         string     `json:"to"`
 	Session    string     `json:"session,omitempty"`
+	OpenItemID string     `json:"open_item_id,omitempty"`
 	Prompt     string     `json:"prompt"`
 	Quiet      bool       `json:"quiet"`
 	DueAt      time.Time  `json:"due_at"`
 	State      string     `json:"state"`
+	Superseded bool       `json:"superseded,omitempty"`
 	Error      string     `json:"error,omitempty"`
 	CreatedAt  time.Time  `json:"created_at"`
 	UpdatedAt  time.Time  `json:"updated_at"`
@@ -55,10 +57,12 @@ func normalizeFollowup(f *Followup) error {
 	f.Agent = strings.TrimSpace(f.Agent)
 	f.To = strings.TrimSpace(f.To)
 	f.Session = strings.TrimSpace(f.Session)
+	f.OpenItemID = strings.TrimSpace(f.OpenItemID)
 	f.Prompt = strings.TrimSpace(f.Prompt)
 	if f.Agent == "" || len(f.Agent) > 200 ||
 		f.To == "" || len(f.To) > 200 ||
 		len(f.Session) > 200 ||
+		len(f.OpenItemID) > 200 ||
 		f.Prompt == "" || len(f.Prompt) > 4000 ||
 		f.DueAt.IsZero() {
 		return ErrInvalidFollowup
@@ -79,6 +83,7 @@ func (s *Store) CreateFollowup(ctx context.Context, f Followup) (Followup, error
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	f.ID = hex.EncodeToString(b[:])
 	f.State = FollowupPending
+	f.Superseded = false
 	f.Error = ""
 	f.CreatedAt = now
 	f.UpdatedAt = now
@@ -95,20 +100,26 @@ func (s *Store) CreateFollowup(ctx context.Context, f Followup) (Followup, error
 	}
 	defer tx.Rollback()
 
-	var pending int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM followups WHERE agent = ? AND state = ?`, f.Agent, FollowupPending).Scan(&pending); err != nil {
-		return Followup{}, err
-	}
-	if pending >= MaxPendingFollowupsPerAgent {
-		return Followup{}, ErrTooManyFollowups
-	}
-	hourAgo := now.Add(-time.Hour).UnixMilli()
-	var recent int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM followups WHERE agent = ? AND created_unix_ms >= ?`, f.Agent, hourAgo).Scan(&recent); err != nil {
-		return Followup{}, err
-	}
-	if recent >= MaxFollowupsPerAgentPerHour {
-		return Followup{}, ErrFollowupRateLimit
+	if f.OpenItemID == "" {
+		var pending int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM followups WHERE agent = ? AND state = ? AND CASE WHEN json_valid(data) THEN COALESCE(json_extract(data, '$.open_item_id'), '') ELSE '' END = ''`,
+			f.Agent, FollowupPending).Scan(&pending); err != nil {
+			return Followup{}, err
+		}
+		if pending >= MaxPendingFollowupsPerAgent {
+			return Followup{}, ErrTooManyFollowups
+		}
+		hourAgo := now.Add(-time.Hour).UnixMilli()
+		var recent int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM followups WHERE agent = ? AND created_unix_ms >= ? AND CASE WHEN json_valid(data) THEN COALESCE(json_extract(data, '$.open_item_id'), '') ELSE '' END = ''`,
+			f.Agent, hourAgo).Scan(&recent); err != nil {
+			return Followup{}, err
+		}
+		if recent >= MaxFollowupsPerAgentPerHour {
+			return Followup{}, ErrFollowupRateLimit
+		}
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO followups (id, agent, state, due_unix_ms, created_unix_ms, updated_unix_ms, data) VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -352,6 +363,182 @@ func (s *Store) CancelFollowup(ctx context.Context, id string) (Followup, error)
 		return Followup{}, ErrFollowupNotPending
 	}
 	return f, tx.Commit()
+}
+
+// PendingFollowupsForOpenItem returns all pending follow-ups linked to openItemID.
+func (s *Store) PendingFollowupsForOpenItem(ctx context.Context, openItemID string) ([]Followup, error) {
+	openItemID = strings.TrimSpace(openItemID)
+	if openItemID == "" {
+		return []Followup{}, nil
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT data FROM followups WHERE state = ? AND CASE WHEN json_valid(data) THEN json_extract(data, '$.open_item_id') END = ? ORDER BY due_unix_ms ASC, id ASC`,
+		FollowupPending, openItemID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Followup{}
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var f Followup
+		if err := json.Unmarshal(raw, &f); err != nil {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+// HasFollowupForOpenItemDue reports whether a follow-up for openItemID at dueAt
+// has already fired (running/completed/failed) or was explicitly cancelled by
+// the user. Pending reminders and system-superseded cancellations are ignored so
+// agent/target reassignments, reschedules back to an earlier date, and reopened
+// items can still schedule cleanly.
+func (s *Store) HasFollowupForOpenItemDue(ctx context.Context, openItemID string, dueAt time.Time) (bool, error) {
+	openItemID = strings.TrimSpace(openItemID)
+	if openItemID == "" || dueAt.IsZero() {
+		return false, nil
+	}
+	dueMS := dueAt.UTC().Truncate(time.Millisecond).UnixMilli()
+	var found int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM followups
+		WHERE due_unix_ms = ?
+		  AND CASE WHEN json_valid(data) THEN json_extract(data, '$.open_item_id') END = ?
+		  AND (
+			state IN (?, ?, ?)
+			OR (state = ? AND CASE WHEN json_valid(data) THEN COALESCE(json_extract(data, '$.superseded'), 0) ELSE 0 END = 0)
+		  )
+		LIMIT 1`,
+		dueMS, openItemID, FollowupRunning, FollowupCompleted, FollowupFailed, FollowupCancelled).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ReplaceOpenItemFollowup atomically cancels any existing pending follow-ups
+// linked to f.OpenItemID and inserts f in a single transaction so a failed
+// insert never loses the previous reminder.
+func (s *Store) ReplaceOpenItemFollowup(ctx context.Context, f Followup) (Followup, error) {
+	if err := normalizeFollowup(&f); err != nil {
+		return Followup{}, err
+	}
+	if f.OpenItemID == "" {
+		return Followup{}, ErrInvalidFollowup
+	}
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return Followup{}, err
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	f.ID = hex.EncodeToString(b[:])
+	f.State = FollowupPending
+	f.Superseded = false
+	f.Error = ""
+	f.CreatedAt = now
+	f.UpdatedAt = now
+	f.FiredAt = nil
+	f.FinishedAt = nil
+
+	data, err := json.Marshal(f)
+	if err != nil {
+		return Followup{}, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Followup{}, err
+	}
+	defer tx.Rollback()
+
+	if _, err := cancelPendingForOpenItemTx(ctx, tx, f.OpenItemID, now); err != nil {
+		return Followup{}, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO followups (id, agent, state, due_unix_ms, created_unix_ms, updated_unix_ms, data) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		f.ID, f.Agent, f.State, f.DueAt.UnixMilli(), now.UnixMilli(), now.UnixMilli(), data); err != nil {
+		return Followup{}, err
+	}
+	return f, tx.Commit()
+}
+
+// CancelFollowupsForOpenItem cancels every pending follow-up linked to openItemID.
+func (s *Store) CancelFollowupsForOpenItem(ctx context.Context, openItemID string) (int, error) {
+	openItemID = strings.TrimSpace(openItemID)
+	if openItemID == "" {
+		return 0, nil
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	cancelled, err := cancelPendingForOpenItemTx(ctx, tx, openItemID, now)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return cancelled, nil
+}
+
+func cancelPendingForOpenItemTx(ctx context.Context, tx *sql.Tx, openItemID string, now time.Time) (int, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT data FROM followups WHERE state = ? AND CASE WHEN json_valid(data) THEN json_extract(data, '$.open_item_id') END = ?`,
+		FollowupPending, openItemID)
+	if err != nil {
+		return 0, err
+	}
+	var pending []Followup
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		var f Followup
+		if err := json.Unmarshal(raw, &f); err != nil {
+			continue
+		}
+		pending = append(pending, f)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	var cancelled int
+	for i := range pending {
+		pending[i].State = FollowupCancelled
+		pending[i].Superseded = true
+		pending[i].UpdatedAt = now
+		pending[i].FinishedAt = &now
+		data, err := json.Marshal(pending[i])
+		if err != nil {
+			return 0, err
+		}
+		res, err := tx.ExecContext(ctx,
+			`UPDATE followups SET state = ?, updated_unix_ms = ?, data = ? WHERE id = ? AND state = ?`,
+			FollowupCancelled, now.UnixMilli(), data, pending[i].ID, FollowupPending)
+		if err != nil {
+			return 0, err
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			cancelled += int(n)
+		}
+	}
+	return cancelled, nil
 }
 
 // InterruptFollowups marks follow-ups that were running before a restart as

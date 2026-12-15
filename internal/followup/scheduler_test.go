@@ -37,13 +37,17 @@ func TestParseDelay(t *testing.T) {
 		d5, err := subject("0d45s")
 		require.NoError(t, err)
 		assert.Equal(t, 45*time.Second, d5)
+
+		d6, err := subject("180d")
+		require.NoError(t, err)
+		assert.Equal(t, 180*24*time.Hour, d6)
 	})
 
 	t.Run("Rejects invalid or out-of-range delays", func(t *testing.T) {
 		_, err := subject("10s")
 		assert.ErrorIs(t, err, ErrInvalidDelay)
 
-		_, err = subject("8d")
+		_, err = subject("181d")
 		assert.ErrorIs(t, err, ErrInvalidDelay)
 
 		_, err = subject("999999999999d")
@@ -369,5 +373,291 @@ func TestScheduler(t *testing.T) {
 		gotOther, err := db.Followup(context.Background(), otherID)
 		require.NoError(t, err)
 		assert.Equal(t, store.FollowupPending, gotOther.State, "unclaimed follow-up stays pending for next startup")
+	})
+}
+
+func TestParseAt(t *testing.T) {
+	subject := ParseAt
+	ny, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+	now := time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC) // 08:00 EST
+
+	t.Run("Parses RFC3339, local datetime, and date-only at 09:00 local", func(t *testing.T) {
+		rfc, err := subject("2026-12-16T14:30:00Z", now, ny)
+		require.NoError(t, err)
+		assert.Equal(t, time.Date(2026, 12, 16, 14, 30, 0, 0, time.UTC), rfc)
+
+		localDT, err := subject("2026-12-15 10:30", now, ny)
+		require.NoError(t, err)
+		assert.Equal(t, time.Date(2026, 12, 15, 15, 30, 0, 0, time.UTC), localDT)
+
+		dateOnly, err := subject("2026-12-15", now, ny)
+		require.NoError(t, err)
+		assert.Equal(t, time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC), dateOnly, "date-only schedules at 09:00 local (14:00 UTC in EST)")
+
+		farFuture, err := subject("2027-05-01", now, ny)
+		require.NoError(t, err)
+		assert.True(t, farFuture.After(now))
+	})
+
+	t.Run("Rejects malformed, past, too-soon, and beyond-180d times", func(t *testing.T) {
+		_, err := subject("tomorrow", now, ny)
+		assert.ErrorIs(t, err, ErrInvalidAt)
+
+		_, err = subject("", now, ny)
+		assert.ErrorIs(t, err, ErrInvalidAt)
+
+		_, err = subject("2026-12-15 08:00:10", now, ny) // only 10s away
+		assert.ErrorIs(t, err, ErrInvalidDelay)
+
+		_, err = subject("2026-12-14", now, ny) // in the past
+		assert.ErrorIs(t, err, ErrInvalidDelay)
+
+		_, err = subject("2027-08-01", now, ny) // >180d
+		assert.ErrorIs(t, err, ErrInvalidDelay)
+	})
+}
+
+func TestSyncOpenItem(t *testing.T) {
+	subject := (*Scheduler).SyncOpenItem
+	ctx := context.Background()
+	ny, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+	now := time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC) // 08:00 EST
+
+	t.Run("Creates, deduplicates, updates, and cancels reminders automatically with open item lifecycle", func(t *testing.T) {
+		db := store.NewTestStore(t)
+		s := New(Config{
+			Store:    db,
+			Location: ny,
+			Now:      func() time.Time { return now },
+		})
+
+		item := store.OpenItem{
+			ID:        "item-1",
+			Title:     "Check Stripe payout",
+			State:     "waiting",
+			WaitingOn: "Stripe support",
+			Agent:     "support",
+			FollowUp:  "2026-12-18",
+		}
+		require.NoError(t, subject(s, ctx, item, "app:support"))
+
+		pending, err := db.PendingFollowupsForOpenItem(ctx, "item-1")
+		require.NoError(t, err)
+		require.Len(t, pending, 1)
+		assert.Equal(t, "support", pending[0].Agent)
+		assert.Equal(t, "app:support", pending[0].To)
+		assert.True(t, pending[0].Quiet)
+		assert.Equal(t, time.Date(2026, 12, 18, 14, 0, 0, 0, time.UTC), pending[0].DueAt)
+		assert.Contains(t, pending[0].Prompt, "item-1")
+		assert.Contains(t, pending[0].Prompt, "list_open_items")
+		firstID := pending[0].ID
+
+		// Re-syncing identical item or editing title/waiting_on keeps the same reminder (no churn).
+		item.Title = "Check Stripe payout (updated)"
+		item.WaitingOn = "Stripe billing"
+		require.NoError(t, subject(s, ctx, item, "app:support"))
+		pending, err = db.PendingFollowupsForOpenItem(ctx, "item-1")
+		require.NoError(t, err)
+		require.Len(t, pending, 1)
+		assert.Equal(t, firstID, pending[0].ID)
+
+		// Rescheduling date replaces the old follow-up atomically.
+		item.FollowUp = "2026-12-22"
+		require.NoError(t, subject(s, ctx, item, "app:support"))
+		pending, err = db.PendingFollowupsForOpenItem(ctx, "item-1")
+		require.NoError(t, err)
+		require.Len(t, pending, 1)
+		assert.NotEqual(t, firstID, pending[0].ID)
+		assert.Equal(t, time.Date(2026, 12, 22, 14, 0, 0, 0, time.UTC), pending[0].DueAt)
+		old, err := db.Followup(ctx, firstID)
+		require.NoError(t, err)
+		assert.Equal(t, store.FollowupCancelled, old.State)
+
+		// Marking done cancels the pending reminder.
+		item.State = "done"
+		require.NoError(t, subject(s, ctx, item, "app:support"))
+		pending, err = db.PendingFollowupsForOpenItem(ctx, "item-1")
+		require.NoError(t, err)
+		assert.Empty(t, pending)
+
+		// Past follow_up date does not error and schedules nothing.
+		pastItem := store.OpenItem{ID: "item-past", Title: "Overdue", State: "todo", Agent: "support", FollowUp: "2026-12-10"}
+		require.NoError(t, subject(s, ctx, pastItem, "app:support"))
+		pending, err = db.PendingFollowupsForOpenItem(ctx, "item-past")
+		require.NoError(t, err)
+		assert.Empty(t, pending)
+	})
+
+	t.Run("Preserves overdue reminders across restart and does not resurrect cancelled ones", func(t *testing.T) {
+		db := store.NewTestStore(t)
+		curNow := now // 08:00 EST on Dec 15
+		s := New(Config{
+			Store:    db,
+			Location: ny,
+			Now:      func() time.Time { return curNow },
+		})
+
+		overdueItem, err := db.SaveOpenItem(ctx, store.OpenItem{
+			Title:    "Check morning report",
+			State:    "todo",
+			Agent:    "support",
+			FollowUp: "2026-12-15",
+		})
+		require.NoError(t, err)
+		require.NoError(t, subject(s, ctx, overdueItem, "app:support"))
+		before, err := db.PendingFollowupsForOpenItem(ctx, overdueItem.ID)
+		require.NoError(t, err)
+		require.Len(t, before, 1)
+
+		// Gateway restarts after 09:00 EST: SyncAllOpenItems must preserve the overdue pending reminder.
+		curNow = time.Date(2026, 12, 15, 14, 15, 0, 0, time.UTC) // 09:15 EST
+		require.NoError(t, s.SyncAllOpenItems(ctx, func(agent string) string { return "app:" + agent }))
+		afterRestart, err := db.PendingFollowupsForOpenItem(ctx, overdueItem.ID)
+		require.NoError(t, err)
+		require.Len(t, afterRestart, 1)
+		assert.Equal(t, before[0].ID, afterRestart[0].ID)
+
+		// User cancels an automatic reminder: SyncAllOpenItems and title edits must not resurrect it.
+		cancelItem, err := db.SaveOpenItem(ctx, store.OpenItem{
+			Title:    "Review contract",
+			State:    "todo",
+			Agent:    "sales",
+			FollowUp: "2026-12-20",
+		})
+		require.NoError(t, err)
+		require.NoError(t, subject(s, ctx, cancelItem, "app:sales"))
+		pending, err := db.PendingFollowupsForOpenItem(ctx, cancelItem.ID)
+		require.NoError(t, err)
+		require.Len(t, pending, 1)
+
+		_, err = db.CancelFollowup(ctx, pending[0].ID)
+		require.NoError(t, err)
+
+		require.NoError(t, s.SyncAllOpenItems(ctx, func(agent string) string { return "app:" + agent }))
+		pending, err = db.PendingFollowupsForOpenItem(ctx, cancelItem.ID)
+		require.NoError(t, err)
+		assert.Empty(t, pending, "cancelled reminder must not be recreated for the same date")
+
+		// Moving follow_up to a new future date schedules a fresh reminder.
+		cancelItem.FollowUp = "2026-12-24"
+		require.NoError(t, subject(s, ctx, cancelItem, "app:sales"))
+		pending, err = db.PendingFollowupsForOpenItem(ctx, cancelItem.ID)
+		require.NoError(t, err)
+		require.Len(t, pending, 1)
+		assert.Equal(t, time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC), pending[0].DueAt)
+	})
+
+	t.Run("Replaces reminder when agent or target changes, date moves back, or done item is reopened", func(t *testing.T) {
+		db := store.NewTestStore(t)
+		s := New(Config{
+			Store:    db,
+			Location: ny,
+			Now:      func() time.Time { return now },
+		})
+
+		item := store.OpenItem{
+			ID:       "item-reassign",
+			Title:    "Confirm contract terms",
+			State:    "todo",
+			Agent:    "support",
+			FollowUp: "2026-12-20",
+		}
+		require.NoError(t, subject(s, ctx, item, "app:support"))
+		pending, err := db.PendingFollowupsForOpenItem(ctx, item.ID)
+		require.NoError(t, err)
+		require.Len(t, pending, 1)
+		firstID := pending[0].ID
+
+		// Changing agent/target without changing follow_up replaces the reminder instead of dropping it.
+		item.Agent = "sales"
+		require.NoError(t, subject(s, ctx, item, "app:sales"))
+		pending, err = db.PendingFollowupsForOpenItem(ctx, item.ID)
+		require.NoError(t, err)
+		require.Len(t, pending, 1)
+		assert.NotEqual(t, firstID, pending[0].ID)
+		assert.Equal(t, "sales", pending[0].Agent)
+		assert.Equal(t, "app:sales", pending[0].To)
+		assert.Equal(t, time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC), pending[0].DueAt)
+
+		// Moving follow_up from Dec 20 -> Dec 22 -> back to Dec 20 recreates the Dec 20 reminder.
+		item.FollowUp = "2026-12-22"
+		require.NoError(t, subject(s, ctx, item, "app:sales"))
+		item.FollowUp = "2026-12-20"
+		require.NoError(t, subject(s, ctx, item, "app:sales"))
+		pending, err = db.PendingFollowupsForOpenItem(ctx, item.ID)
+		require.NoError(t, err)
+		require.Len(t, pending, 1)
+		assert.Equal(t, time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC), pending[0].DueAt)
+
+		// Marking done cancels the reminder; reopening as todo on the same future date recreates it.
+		item.State = "done"
+		require.NoError(t, subject(s, ctx, item, "app:sales"))
+		pending, err = db.PendingFollowupsForOpenItem(ctx, item.ID)
+		require.NoError(t, err)
+		assert.Empty(t, pending)
+
+		item.State = "todo"
+		require.NoError(t, subject(s, ctx, item, "app:sales"))
+		pending, err = db.PendingFollowupsForOpenItem(ctx, item.ID)
+		require.NoError(t, err)
+		require.Len(t, pending, 1)
+		assert.Equal(t, time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC), pending[0].DueAt)
+	})
+
+	t.Run("Open item reminders do not exhaust manual follow-up caps and concurrent syncs stay deduplicated", func(t *testing.T) {
+		db := store.NewTestStore(t)
+		s := New(Config{
+			Store:    db,
+			Location: ny,
+			Now:      func() time.Time { return now },
+		})
+
+		// Fill manual follow-up budget to the cap; open-item sync still succeeds.
+		for range store.MaxPendingFollowupsPerAgent {
+			_, err := s.Schedule(ctx, store.Followup{Agent: "support", To: "app:support", Prompt: "manual", Quiet: true}, time.Hour)
+			require.NoError(t, err)
+		}
+		item := store.OpenItem{ID: "item-cap", Title: "Verify billing", State: "todo", Agent: "support", FollowUp: "2026-12-21"}
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				assert.NoError(t, subject(s, ctx, item, "app:support"))
+			}()
+		}
+		wg.Wait()
+
+		pending, err := db.PendingFollowupsForOpenItem(ctx, item.ID)
+		require.NoError(t, err)
+		assert.Len(t, pending, 1)
+	})
+
+	t.Run("SyncAllOpenItems backfills active future items idempotently on startup", func(t *testing.T) {
+		db := store.NewTestStore(t)
+		saved, err := db.SaveOpenItem(ctx, store.OpenItem{
+			Title:    "Review trial cohort",
+			State:    "todo",
+			Agent:    "sales",
+			FollowUp: "2026-12-20",
+		})
+		require.NoError(t, err)
+
+		s := New(Config{
+			Store:    db,
+			Location: ny,
+			Now:      func() time.Time { return now },
+		})
+		targetFor := func(agent string) string { return "app:" + agent }
+
+		require.NoError(t, s.SyncAllOpenItems(ctx, targetFor))
+		require.NoError(t, s.SyncAllOpenItems(ctx, targetFor))
+
+		pending, err := db.PendingFollowupsForOpenItem(ctx, saved.ID)
+		require.NoError(t, err)
+		require.Len(t, pending, 1)
+		assert.Equal(t, "app:sales", pending[0].To)
 	})
 }

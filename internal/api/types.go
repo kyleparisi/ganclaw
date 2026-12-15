@@ -248,14 +248,16 @@ type MessagesResponse struct {
 	Truncated bool               `json:"truncated,omitempty"`
 }
 
-// FollowupRequest schedules a one-shot delayed checkback for an agent.
+// FollowupRequest schedules a one-shot delayed checkback or reminder for an agent.
+// Provide either DelaySeconds or At (wall-clock time), not both.
 type FollowupRequest struct {
 	Agent          string `json:"agent"`
 	To             string `json:"to"`
 	Via            string `json:"via,omitempty"`
 	Session        string `json:"session,omitempty"`
 	Prompt         string `json:"prompt"`
-	DelaySeconds   int    `json:"delay_seconds"`
+	DelaySeconds   int    `json:"delay_seconds,omitempty"`
+	At             string `json:"at,omitempty"`
 	IdempotencyKey string `json:"idempotency_key,omitempty"`
 	// Quiet suppresses typing, streaming, and NO_REPLY answers. Defaults to true when omitted.
 	Quiet *bool `json:"quiet,omitempty"`

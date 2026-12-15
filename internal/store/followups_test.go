@@ -229,4 +229,104 @@ func TestFollowups(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, FollowupPending, got.State)
 	})
+
+	t.Run("PendingFollowupsForOpenItem and CancelFollowupsForOpenItem isolate linked reminders", func(t *testing.T) {
+		db := NewTestStore(t)
+		due := time.Now().UTC().Add(time.Hour)
+
+		linked, err := subject(db, ctx, Followup{Agent: "support", To: "app:support", OpenItemID: "item-1", Prompt: "Check item-1", DueAt: due})
+		require.NoError(t, err)
+		other, err := subject(db, ctx, Followup{Agent: "support", To: "app:support", OpenItemID: "item-2", Prompt: "Check item-2", DueAt: due})
+		require.NoError(t, err)
+		manual, err := subject(db, ctx, Followup{Agent: "support", To: "app:support", Prompt: "Manual", DueAt: due})
+		require.NoError(t, err)
+
+		got, err := db.PendingFollowupsForOpenItem(ctx, "item-1")
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, linked.ID, got[0].ID)
+
+		cancelled, err := db.CancelFollowupsForOpenItem(ctx, "item-1")
+		require.NoError(t, err)
+		assert.Equal(t, 1, cancelled)
+
+		gotAfter, err := db.PendingFollowupsForOpenItem(ctx, "item-1")
+		require.NoError(t, err)
+		assert.Empty(t, gotAfter)
+
+		gotOther, err := db.Followup(ctx, other.ID)
+		require.NoError(t, err)
+		assert.Equal(t, FollowupPending, gotOther.State)
+		gotManual, err := db.Followup(ctx, manual.ID)
+		require.NoError(t, err)
+		assert.Equal(t, FollowupPending, gotManual.State)
+	})
+
+	t.Run("ReplaceOpenItemFollowup and HasFollowupForOpenItemDue distinguish superseded from user-cancelled and tolerate corrupt rows", func(t *testing.T) {
+		db := NewTestStore(t)
+		due := time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC)
+
+		// Insert a corrupt non-JSON row to ensure json_extract queries never fail.
+		_, err := db.db.ExecContext(ctx,
+			`INSERT INTO followups (id, agent, state, due_unix_ms, created_unix_ms, updated_unix_ms, data) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			"corrupt-open-item", "support", FollowupPending, due.UnixMilli(), due.UnixMilli(), due.UnixMilli(), []byte("{broken"))
+		require.NoError(t, err)
+
+		first, err := db.ReplaceOpenItemFollowup(ctx, Followup{
+			Agent: "support", To: "app:support", OpenItemID: "item-1", Prompt: "First reminder", Quiet: true, DueAt: due,
+		})
+		require.NoError(t, err)
+
+		// Pending row does not count as seen so agent/target reassignment on the same due date succeeds.
+		seen, err := db.HasFollowupForOpenItemDue(ctx, "item-1", due)
+		require.NoError(t, err)
+		assert.False(t, seen)
+
+		// Invalid replacement leaves the existing pending reminder intact.
+		_, err = db.ReplaceOpenItemFollowup(ctx, Followup{
+			Agent: "support", To: "app:support", OpenItemID: "item-1", Prompt: strings.Repeat("x", 4001), Quiet: true, DueAt: due,
+		})
+		assert.ErrorIs(t, err, ErrInvalidFollowup)
+		stillPending, err := db.PendingFollowupsForOpenItem(ctx, "item-1")
+		require.NoError(t, err)
+		require.Len(t, stillPending, 1)
+		assert.Equal(t, first.ID, stillPending[0].ID)
+
+		// Replacing atomically marks the prior row cancelled + superseded.
+		due2 := due.Add(24 * time.Hour)
+		second, err := db.ReplaceOpenItemFollowup(ctx, Followup{
+			Agent: "sales", To: "app:sales", OpenItemID: "item-1", Prompt: "Moved reminder", Quiet: true, DueAt: due2,
+		})
+		require.NoError(t, err)
+		old, err := db.Followup(ctx, first.ID)
+		require.NoError(t, err)
+		assert.Equal(t, FollowupCancelled, old.State)
+		assert.True(t, old.Superseded)
+
+		// Superseded cancellation does not block rescheduling back to the earlier date.
+		seen, err = db.HasFollowupForOpenItemDue(ctx, "item-1", due)
+		require.NoError(t, err)
+		assert.False(t, seen)
+
+		// User cancellation (CancelFollowup) leaves Superseded=false and blocks re-creation.
+		userCancelled, err := db.CancelFollowup(ctx, second.ID)
+		require.NoError(t, err)
+		assert.False(t, userCancelled.Superseded)
+		seen, err = db.HasFollowupForOpenItemDue(ctx, "item-1", due2)
+		require.NoError(t, err)
+		assert.True(t, seen)
+
+		// Completed reminders also count as seen.
+		due3 := due.Add(48 * time.Hour)
+		third, err := db.ReplaceOpenItemFollowup(ctx, Followup{
+			Agent: "sales", To: "app:sales", OpenItemID: "item-1", Prompt: "Third", Quiet: true, DueAt: due3,
+		})
+		require.NoError(t, err)
+		_, err = db.ClaimDueFollowups(ctx, due3.Add(time.Second), 10)
+		require.NoError(t, err)
+		require.NoError(t, db.FinishFollowup(ctx, third.ID, FollowupCompleted, ""))
+		seen, err = db.HasFollowupForOpenItemDue(ctx, "item-1", due3)
+		require.NoError(t, err)
+		assert.True(t, seen)
+	})
 }

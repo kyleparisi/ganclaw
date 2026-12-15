@@ -19,17 +19,26 @@ import (
 const (
 	// MinDelay prevents tight busy-polling loops.
 	MinDelay = 30 * time.Second
-	// MaxDelay bounds how far ahead a one-shot checkback can be scheduled.
-	MaxDelay = 7 * 24 * time.Hour
+	// MaxDelayDays bounds how far ahead a one-shot follow-up or reminder can be scheduled.
+	MaxDelayDays = 180
+	// MaxDelay bounds how far ahead a one-shot checkback or reminder can be scheduled.
+	MaxDelay = MaxDelayDays * 24 * time.Hour
 
 	MinDelaySeconds = int(MinDelay / time.Second)
 	MaxDelaySeconds = int(MaxDelay / time.Second)
+
+	// DefaultReminderHour is the local hour used for date-only reminders and
+	// open-item follow_up dates (09:00 local time).
+	DefaultReminderHour = 9
 
 	defaultPollInterval  = 5 * time.Second
 	defaultMaxConcurrent = 4
 )
 
-var ErrInvalidDelay = errors.New("delay must be between 30s and 168h (7d)")
+var (
+	ErrInvalidDelay = errors.New("delay must be between 30s and 180d")
+	ErrInvalidAt    = errors.New("at must be YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DDTHH:MM, or RFC3339")
+)
 
 // notifiedError marks a RunTurn error that has already been reported to the
 // recipient chat (e.g. by the router), so the scheduler won't double-notify.
@@ -48,7 +57,7 @@ func AlreadyNotified(err error) error {
 	return notifiedError{err: err}
 }
 
-// ParseDelay parses a positive duration string like "30s", "2m", "1h30m", or "2d".
+// ParseDelay parses a positive duration string like "30s", "2m", "1h30m", or "14d".
 func ParseDelay(s string) (time.Duration, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -57,7 +66,7 @@ func ParseDelay(s string) (time.Duration, error) {
 	var total time.Duration
 	if idx := strings.IndexByte(s, 'd'); idx != -1 {
 		days, err := strconv.Atoi(s[:idx])
-		if err != nil || days < 0 || days > 7 {
+		if err != nil || days < 0 || days > MaxDelayDays {
 			return 0, ErrInvalidDelay
 		}
 		total = time.Duration(days) * 24 * time.Hour
@@ -74,6 +83,63 @@ func ParseDelay(s string) (time.Duration, error) {
 		return 0, err
 	}
 	return total, nil
+}
+
+// ParseAt parses a wall-clock timestamp (RFC3339, local "YYYY-MM-DD HH:MM[:SS]",
+// "YYYY-MM-DDTHH:MM[:SS]", or date-only "YYYY-MM-DD" at 09:00 local time) and
+// verifies it falls within [MinDelay, MaxDelay] from now.
+func ParseAt(s string, now time.Time, loc *time.Location) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, ErrInvalidAt
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	var due time.Time
+	var parsed bool
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		due, parsed = t, true
+	}
+	if !parsed {
+		for _, layout := range []string{
+			"2006-01-02T15:04:05",
+			"2006-01-02 15:04:05",
+			"2006-01-02T15:04",
+			"2006-01-02 15:04",
+		} {
+			if t, err := time.ParseInLocation(layout, s, loc); err == nil {
+				due, parsed = t, true
+				break
+			}
+		}
+	}
+	if !parsed {
+		if t, ok := parseOpenItemDate(s, loc); ok {
+			due, parsed = t, true
+		}
+	}
+	if !parsed {
+		return time.Time{}, ErrInvalidAt
+	}
+	dueUTC := due.UTC()
+	if err := ValidateDelay(dueUTC.Sub(now.UTC())); err != nil {
+		return time.Time{}, err
+	}
+	return dueUTC, nil
+}
+
+// parseOpenItemDate parses a YYYY-MM-DD date string at DefaultReminderHour (09:00)
+// in loc without enforcing relative range bounds against now.
+func parseOpenItemDate(s string, loc *time.Location) (time.Time, bool) {
+	if loc == nil {
+		loc = time.Local
+	}
+	t, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(s), loc)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return time.Date(t.Year(), t.Month(), t.Day(), DefaultReminderHour, 0, 0, 0, loc).UTC(), true
 }
 
 // ValidateDelay checks that d is within the supported follow-up bounds.
@@ -97,9 +163,9 @@ func BuildPrompt(f store.Followup) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[Scheduled follow-up %s]\n%s\n\n", f.ID, f.Prompt)
 	if f.Quiet {
-		b.WriteString("A scheduled checkback triggered with the note above. Check the current status and report the outcome to the user. If the work is still in progress, you may schedule another follow-up (stop polling and inform the user if it appears stuck or has waited too long) and reply NO_REPLY to stay silent.")
+		b.WriteString("A scheduled checkback/reminder triggered with the note above. Verify the current state first: if it is already resolved, close any linked open item and reply NO_REPLY to stay silent; if external work is still in progress, you may schedule another follow-up (stop polling and inform the user if it appears stuck or has waited too long) and reply NO_REPLY. Otherwise, report the outcome or nudge the user concisely.")
 	} else {
-		b.WriteString("A scheduled checkback triggered with the note above. Check the current status and report the outcome to the user.")
+		b.WriteString("A scheduled checkback/reminder triggered with the note above. Check any relevant current state and report the outcome or nudge the user concisely.")
 	}
 	return b.String()
 }
@@ -123,6 +189,12 @@ type Config struct {
 	MaxConcurrent int
 	// PollInterval is the maximum sleep between store checks; default 5s.
 	PollInterval time.Duration
+	// Location resolves date-only reminders and open-item follow_up dates; default time.Local.
+	Location *time.Location
+	// OpenItemTarget resolves the default delivery destination for an open item's
+	// linked agent. When set, Run periodically re-syncs open items (every 24h) so
+	// items more than 180d out automatically schedule once they enter range. Optional.
+	OpenItemTarget func(agent string) string
 	// Now defaults to time.Now.
 	Now    func() time.Time
 	Logger *slog.Logger
@@ -132,6 +204,7 @@ type Config struct {
 type Scheduler struct {
 	cfg       Config
 	log       *slog.Logger
+	syncMu    sync.Mutex
 	wake      chan struct{}
 	slotFreed chan struct{}
 	sem       chan struct{}
@@ -149,6 +222,9 @@ func New(cfg Config) *Scheduler {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.Location == nil {
+		cfg.Location = time.Local
+	}
 	if cfg.Claim == nil && cfg.Store != nil {
 		cfg.Claim = cfg.Store.ClaimDueFollowups
 	}
@@ -163,7 +239,17 @@ func New(cfg Config) *Scheduler {
 
 // Schedule validates, persists, and wakes the scheduler for a new follow-up.
 func (s *Scheduler) Schedule(ctx context.Context, f store.Followup, delay time.Duration) (store.Followup, error) {
-	if err := ValidateDelay(delay); err != nil {
+	now := s.cfg.Now().UTC()
+	return s.scheduleAt(ctx, f, now.Add(delay), now)
+}
+
+// ScheduleAt validates a wall-clock due time, persists the follow-up, and wakes the scheduler.
+func (s *Scheduler) ScheduleAt(ctx context.Context, f store.Followup, dueAt time.Time) (store.Followup, error) {
+	return s.scheduleAt(ctx, f, dueAt.UTC(), s.cfg.Now().UTC())
+}
+
+func (s *Scheduler) scheduleAt(ctx context.Context, f store.Followup, dueAt, now time.Time) (store.Followup, error) {
+	if err := ValidateDelay(dueAt.Sub(now)); err != nil {
 		return store.Followup{}, err
 	}
 	if s.cfg.Validate != nil {
@@ -171,13 +257,135 @@ func (s *Scheduler) Schedule(ctx context.Context, f store.Followup, delay time.D
 			return store.Followup{}, err
 		}
 	}
-	f.DueAt = s.cfg.Now().UTC().Add(delay)
+	f.DueAt = dueAt
 	created, err := s.cfg.Store.CreateFollowup(ctx, f)
 	if err != nil {
 		return store.Followup{}, err
 	}
 	s.Wake()
 	return created, nil
+}
+
+// SyncOpenItem keeps a single automatic reminder synchronized with an open item's
+// follow_up date. Existing overdue reminders are preserved so restart recovery
+// still delivers them, user-cancelled or completed reminders for the same date
+// are not resurrected, and rescheduling replaces the old reminder atomically.
+func (s *Scheduler) SyncOpenItem(ctx context.Context, item store.OpenItem, to string) error {
+	if item.ID == "" {
+		return nil
+	}
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+
+	existing, err := s.cfg.Store.PendingFollowupsForOpenItem(ctx, item.ID)
+	if err != nil {
+		return err
+	}
+	if item.State == "done" || item.FollowUp == "" || item.Agent == "" || to == "" {
+		if len(existing) > 0 {
+			_, err = s.cfg.Store.CancelFollowupsForOpenItem(ctx, item.ID)
+			return err
+		}
+		return nil
+	}
+	dueAt, ok := parseOpenItemDate(item.FollowUp, s.cfg.Location)
+	if !ok {
+		if len(existing) > 0 {
+			_, err = s.cfg.Store.CancelFollowupsForOpenItem(ctx, item.ID)
+			return err
+		}
+		return nil
+	}
+	wantDue := dueAt.UTC().Truncate(time.Millisecond)
+
+	// Preserve an already-matching pending reminder even if it became overdue
+	// while the gateway was down, so Run delivers it instead of cancelling it.
+	if len(existing) == 1 &&
+		existing[0].Agent == item.Agent &&
+		existing[0].To == to &&
+		existing[0].DueAt.Equal(wantDue) {
+		return nil
+	}
+
+	// Do not resurrect a reminder that was already cancelled or delivered for
+	// this item and due date; only clear any stale pending rows for other dates.
+	seenForDue, err := s.cfg.Store.HasFollowupForOpenItemDue(ctx, item.ID, wantDue)
+	if err != nil {
+		return err
+	}
+	if seenForDue {
+		if len(existing) > 0 {
+			_, err = s.cfg.Store.CancelFollowupsForOpenItem(ctx, item.ID)
+			return err
+		}
+		return nil
+	}
+
+	now := s.cfg.Now().UTC()
+	if err := ValidateDelay(dueAt.Sub(now)); err != nil {
+		// Dates in the past, already past 09:00 today, or beyond MaxDelay don't
+		// auto-schedule; cancel any stale pending reminder for a different date.
+		if len(existing) > 0 {
+			_, err = s.cfg.Store.CancelFollowupsForOpenItem(ctx, item.ID)
+			return err
+		}
+		return nil
+	}
+	if s.cfg.Validate != nil {
+		if err := s.cfg.Validate(item.Agent, to); err != nil {
+			return err
+		}
+	}
+	_, err = s.cfg.Store.ReplaceOpenItemFollowup(ctx, store.Followup{
+		Agent:      item.Agent,
+		To:         to,
+		OpenItemID: item.ID,
+		Prompt:     openItemReminderPrompt(item),
+		Quiet:      true,
+		DueAt:      dueAt,
+	})
+	if err != nil {
+		return err
+	}
+	s.Wake()
+	return nil
+}
+
+// CancelOpenItem cancels any pending automatic reminder linked to an open item.
+func (s *Scheduler) CancelOpenItem(ctx context.Context, openItemID string) error {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	_, err := s.cfg.Store.CancelFollowupsForOpenItem(ctx, openItemID)
+	return err
+}
+
+// SyncAllOpenItems ensures every active open item with a future follow_up date
+// has a matching scheduled reminder (idempotent on restart).
+func (s *Scheduler) SyncAllOpenItems(ctx context.Context, targetFor func(agent string) string) error {
+	if targetFor == nil {
+		return nil
+	}
+	items, err := s.cfg.Store.OpenItems(ctx, false)
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
+		to := ""
+		if item.Agent != "" {
+			to = targetFor(item.Agent)
+		}
+		if err := s.SyncOpenItem(ctx, item, to); err != nil {
+			s.log.Warn("sync open item reminder", "open_item", item.ID, "agent", item.Agent, "err", err)
+		}
+	}
+	return nil
+}
+
+func openItemReminderPrompt(item store.OpenItem) string {
+	return fmt.Sprintf(
+		"Open item follow-up due (%s, id=%s). Call list_open_items to read the latest title, state, and waiting_on details, check recent conversation or workspace state to see if it is already resolved, and if it is done call save_open_item(id=%q, state=\"done\") and reply NO_REPLY. Otherwise, nudge the user concisely and offer to update or reschedule the open item.",
+		item.FollowUp, item.ID, item.ID,
+	)
 }
 
 // Interrupt marks follow-ups left running by a previous process as failed and
@@ -205,6 +413,12 @@ func (s *Scheduler) Wake() {
 // in-flight follow-up dispatches to finish.
 func (s *Scheduler) Run(ctx context.Context) {
 	defer s.wg.Wait()
+	var dailySync <-chan time.Time
+	if s.cfg.OpenItemTarget != nil {
+		ticker := time.NewTicker(24 * time.Hour)
+		defer ticker.Stop()
+		dailySync = ticker.C
+	}
 	for {
 		if ctx.Err() != nil {
 			return
@@ -228,6 +442,11 @@ func (s *Scheduler) Run(ctx context.Context) {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-dailySync:
+			timer.Stop()
+			if err := s.SyncAllOpenItems(ctx, s.cfg.OpenItemTarget); err != nil && ctx.Err() == nil {
+				s.log.Warn("periodic open item reminder sync failed", "err", err)
+			}
 		case <-s.wake:
 			timer.Stop()
 		case <-s.slotFreed:

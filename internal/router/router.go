@@ -134,7 +134,10 @@ type Config struct {
 	TypingInterval time.Duration // default 4s
 	IdleTimeout    time.Duration // idle per-chat worker exits after this; default 5m
 	QueueSize      int           // pending messages per chat; default 16
-	Logger         *slog.Logger
+	// Timezone is an optional display name (e.g. "America/New_York") included in
+	// static reminder instructions.
+	Timezone string
+	Logger   *slog.Logger
 }
 
 type Router struct {
@@ -603,7 +606,7 @@ func (r *Router) process(m Message) {
 	if instructions != "" {
 		instructions += "\n\n"
 	}
-	instructions += turnBudgetInstructions(r.cfg.TurnTimeout, m.ReadOnly)
+	instructions += turnBudgetInstructions(r.cfg.TurnTimeout, m.ReadOnly, r.cfg.Timezone)
 	settings := a.Settings.WithOverrides(m.Settings)
 	if m.ReadOnly {
 		settings.CodexSandbox = "read-only"
@@ -721,7 +724,7 @@ func (r *Router) processWarm(m Message) {
 	if instructions != "" {
 		instructions += "\n\n"
 	}
-	instructions += turnBudgetInstructions(r.cfg.TurnTimeout, false)
+	instructions += turnBudgetInstructions(r.cfg.TurnTimeout, false, r.cfg.Timezone)
 	settings := a.Settings.WithOverrides(m.Settings)
 
 	start := time.Now()
@@ -752,12 +755,33 @@ func (r *Router) processWarm(m Message) {
 // It depends only on config, never on per-turn state like the deadline, so
 // the instructions stay identical across turns and providers' prompt caches
 // keep hitting on resumed conversations.
-func turnBudgetInstructions(budget time.Duration, readOnly bool) string {
+func turnBudgetInstructions(budget time.Duration, readOnly bool, timezone string) string {
 	text := fmt.Sprintf(`# Long-running work
 
 Each turn is limited to about %s. Break anything that might take a while (builds, test suites, migrations, waiting on CI) into small units of safe, resumable work. Save progress as you go, and if work remains, end with a clear handoff: what's done, what's left, and the next step. Don't claim unfinished work is complete.`, shortDuration(budget))
 	if !readOnly {
-		text += "\n\nOnce your turn ends, nothing wakes you up unless a follow-up checkback is scheduled. Never say you will monitor CI, builds, deploys, or follow up later unless you actually schedule a checkback before ending your turn."
+		tzLabel := strings.TrimSpace(timezone)
+		if tzLabel == "" {
+			tzLabel = "server local time"
+		}
+		text += fmt.Sprintf(`
+
+Once your turn ends, nothing wakes you up unless a follow-up checkback is scheduled. Never say you will monitor CI, builds, deploys, or follow up later unless you actually schedule a checkback before ending your turn.
+
+# Proactive reminders & follow-ups
+
+Be proactive about setting reminders without waiting for the user to explicitly say "remind me". When a conversation involves:
+- a future commitment or timeframe ("I'll check this tonight", "let's revisit Friday", "check back in 2 weeks"),
+- an external dependency or waiting-on item (waiting on a reply, approval, vendor, payout, or experiment window), or
+- a deadline or due date worth nudging on,
+
+automatically schedule a reminder with schedule_followup (accepts relative delay or wall-clock at in %s, up to 180d) and/or record it with save_open_item (setting follow_up as YYYY-MM-DD with agent automatically schedules a 09:00 %s reminder).
+
+Guardrails so reminders stay helpful and never spammy:
+- Check list_followups / list_open_items first to avoid duplicates; update or cancel existing ones when plans change.
+- Default to daytime hours (09:00 %s) unless a specific time was discussed.
+- Briefly note any reminder you set in one short line (e.g. "Set a reminder for Fri 9am — let me know if you want to adjust or cancel it.") so the user stays in control.
+- Keep quiet=true and verify current state when waking up; if the item is already resolved, close any linked open item and reply NO_REPLY instead of pinging.`, tzLabel, tzLabel, tzLabel)
 	}
 	return text
 }
