@@ -63,23 +63,8 @@ final class AppStore {
                 }
             }
         }, { [weak self] target in
-            guard let self, self.client != nil else { return }
-            Task {
-                await self.refresh()
-                if target.hasPrefix("job:") {
-                    let job = String(target.dropFirst(4))
-                    if self.state.jobs.contains(where: { $0.name == job }) {
-                        #if os(macOS)
-                        self.select(.job(job))
-                        #else
-                        self.openJob(job)
-                        #endif
-                        return
-                    }
-                }
-                guard self.state.agents.contains(where: { $0.name == target }) else { return }
-                self.openThread(target)
-            }
+            guard let self else { return }
+            Task { await self.openNotification(target) }
         }, { [weak self] message in self?.send(.notifications(.failed, error: message)) })
     }
 
@@ -535,6 +520,26 @@ final class AppStore {
     }
 
     // MARK: Navigation
+
+    @discardableResult
+    func openNotification(_ target: String) async -> Bool {
+        guard client != nil else { return false }
+        await refresh()
+        if target.hasPrefix("job:") {
+            let job = String(target.dropFirst(4))
+            if state.jobs.contains(where: { $0.name == job }) {
+                #if os(macOS)
+                select(.job(job))
+                #else
+                openJob(job)
+                #endif
+                return true
+            }
+        }
+        guard state.agents.contains(where: { $0.name == target }) else { return false }
+        openThread(target)
+        return true
+    }
 
     func openThread(_ agent: String) {
         #if os(macOS)

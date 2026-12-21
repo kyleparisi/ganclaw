@@ -50,6 +50,12 @@ struct ThreadView: View {
         }
         // Starting to type counts as having read the conversation.
         .onChange(of: composerFocused) { _, focused in if focused { markLatestRead(t) } }
+        // Resign focus when another route (such as a tapped notification) pushes
+        // over this thread or this thread pops; UIKit otherwise restores first
+        // responder mid-pop without recomputing SwiftUI's keyboard safe area.
+        .onChange(of: store.state.path) { _, path in
+            if path.last != .thread(agent) { composerFocused = false }
+        }
     }
 
     // MARK: Header

@@ -88,6 +88,20 @@ final class ComposerPasteTests: XCTestCase {
         XCTAssertFalse(view.wantsFocus)
     }
 
+    func testEndingEditingClearsPendingFocusFlag() {
+        var focused = true
+        let binding = Binding(get: { focused }, set: { focused = $0 })
+        let coordinator = composer(focused: binding).makeCoordinator()
+        let view = ImagePasteTextView()
+        view.setWantsFocus(true)
+        XCTAssertTrue(view.wantsFocus)
+
+        coordinator.textViewDidEndEditing(view)
+
+        XCTAssertFalse(view.wantsFocus)
+        XCTAssertFalse(focused)
+    }
+
     func testPredictiveTextSettingUpdatesInlinePredictionAndAutocorrect() {
         let view = ImagePasteTextView()
         view.applyPredictiveText(false)

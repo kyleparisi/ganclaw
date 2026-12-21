@@ -688,3 +688,67 @@ def test_nested_agent_tree_collapse_rollup_and_ignore(paired, fake):
         fake.post("/admin/parent", {"agent": "builder", "parent": ""})
         fake.post("/admin/parent", {"agent": "research", "parent": ""})
         app.post("/refresh")
+
+
+def test_notification_then_back_with_keyboard_open_preserves_scroll_position(paired, fake):
+    app = paired
+    for i in range(25):
+        fake.post("/admin/post", {"agent": "mailbox", "text": f"Scroll check {i}\n" + "line\n" * 3})
+        fake.post("/admin/post", {"agent": "builder", "text": f"Alert check {i}\n" + "line\n" * 3})
+
+    app.tap("inbox.row.mailbox")
+    app.wait_screen("thread:mailbox")
+    wait_for(lambda: app.thread("mailbox").get("loaded"), what="mailbox loaded")
+    newest_msg = wait_for(
+        lambda: next((m for m in reversed(app.messages("mailbox")) if m["text"].startswith("Scroll check 24")), None),
+        what="latest mailbox scroll message",
+    )
+    if app.element("thread.latest"):
+        app.tap("thread.latest")
+        wait_for(lambda: app.element("thread.latest") is None, what="jumped to latest")
+
+    composer_closed = wait_for(lambda: app.element("composer.text"), what="mailbox composer")
+    closed_y = composer_closed["frame"][1]
+
+    # Open the keyboard in mailbox before tapping a notification for another thread.
+    app.tap("composer.text")
+    wait_for(lambda: app.state().get("composer_focused") is True, what="mailbox composer focused")
+    wait_for(lambda: app.element("thread.latest") is None, what="stayed at bottom with keyboard open")
+    time.sleep(0.5)
+    open_y = app.element("composer.text")["frame"][1]
+    software_keyboard_shown = open_y < closed_y - 50
+
+    # Tap a notification for builder, pushing it on top of mailbox, then go back.
+    app.post("/notification", {"target": "builder"})
+    app.wait_screen("thread:builder")
+    wait_for(lambda: app.thread("builder").get("loaded"), what="builder loaded")
+    app.tap("thread.back")
+    app.wait_screen("thread:mailbox")
+
+    # Returning to mailbox dismisses the keyboard cleanly, keeps the bottom
+    # scroll position (no Jump to latest drift), and leaves the composer ready
+    # to lift above the keyboard if focused again.
+    wait_for(lambda: app.state().get("composer_focused") is False, what="composer unfocused after back")
+    wait_for(
+        lambda: (el := app.element("composer.text")) and abs(el["frame"][1] - closed_y) <= 4,
+        what="composer returns to bottom",
+    )
+    time.sleep(0.5)
+    assert app.state().get("composer_focused") is False
+    assert app.element("thread.latest") is None, "returning from notification should keep bottom scroll position"
+    newest = wait_for(lambda: app.element(f"message.{newest_msg['id']}"), what="newest message visible")
+    composer_after = app.element("composer.text")
+    assert newest["frame"][1] + newest["frame"][3] <= composer_after["frame"][1] + 4
+    app.screenshot("17-notification-back-scroll")
+
+    # Focusing the composer again must lift cleanly above the keyboard (not stay buried).
+    app.tap("composer.text")
+    wait_for(lambda: app.state().get("composer_focused") is True, what="composer refocused")
+    if software_keyboard_shown:
+        wait_for(
+            lambda: (el := app.element("composer.text")) and abs(el["frame"][1] - open_y) <= 8,
+            what="composer lifts cleanly on refocus",
+        )
+    assert app.element("thread.latest") is None
+    app.tap("thread.back")
+    app.wait_screen("inbox")
