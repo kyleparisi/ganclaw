@@ -92,7 +92,7 @@ Routes (`Ganclaw/Control/ControlRoutes.swift`):
 - State: `GET /state` (the whole `AppState` as snake_case JSON, plus
   `screen`, `inbox_rows`, and `speech` with fake speech), `GET /actions`.
 - Intents (the same AppStore methods views call, for what a simulator
-  can't tap): `/pair`, `/unpair`, `/refresh`, `/navigate`, `/filter`,
+  can't tap): `/pair`, `/unpair`, `/refresh`, `/navigate`, `/notification`, `/filter`,
   `/type`, `/composer/paste`, `/send`, `/choose`, `/stop`, `/reset`, `/attach/open|add|note|send|close`,
   `/drive/start|say|mute|short|repeat|exit`.
 

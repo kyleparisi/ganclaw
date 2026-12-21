@@ -63,7 +63,10 @@ struct ComposerTextView: UIViewRepresentable {
             if parent.text != textView.text { parent.text = textView.text }
         }
         func textViewDidBeginEditing(_ textView: UITextView) { report(true) }
-        func textViewDidEndEditing(_ textView: UITextView) { report(false) }
+        func textViewDidEndEditing(_ textView: UITextView) {
+            (textView as? ImagePasteTextView)?.clearWantsFocus()
+            report(false)
+        }
 
         func report(_ focused: Bool) {
             guard !syncing, parent.focused != focused else { return }
@@ -82,6 +85,12 @@ final class ImagePasteTextView: UITextView {
     func setWantsFocus(_ focused: Bool) {
         wantsFocus = focused
         applyFocus()
+    }
+
+    /// Clears a pending focus flag when UIKit ends editing on its own so
+    /// re-entering a window cannot spuriously re-open the keyboard.
+    func clearWantsFocus() {
+        wantsFocus = false
     }
 
     func applyPredictiveText(_ enabled: Bool) {

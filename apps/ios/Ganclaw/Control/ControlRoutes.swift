@@ -51,6 +51,13 @@ struct ControlRoutes {
 
         case ("POST", "/navigate"):
             return await navigate(body)
+        case ("POST", "/notification"):
+            guard store.api != nil else { return .error("not paired", status: 409) }
+            let target = str(body, "target")
+            guard await store.openNotification(target) else {
+                return .error("unknown notification target \(target)", status: 404)
+            }
+            return .ok
         case ("POST", "/filter"):
             guard let f = InboxFilter(rawValue: str(body, "filter")) else { return .error("filter must be all, running, needsYou, jobs or tasks") }
             store.send(.setFilter(f))
@@ -148,11 +155,23 @@ struct ControlRoutes {
         obj["screen"] = store.state.currentScreen
         obj["inbox_rows"] = store.state.inboxRows.map(\.name)
         obj["background_runs"] = store.state.backgroundRuns.map(\.id)
+        obj["composer_focused"] = hasFocusedComposer()
         if let fake = server.fakeSpeech {
             obj["speech"] = ["spoken": fake.spoken, "voices_used": fake.voicesUsed, "voice": fake.preferences.voiceID,
                              "listening": fake.listening, "speaking": fake.isSpeaking] as [String: Any]
         }
         return .json(obj)
+    }
+
+    private func hasFocusedComposer() -> Bool {
+        func walk(_ view: UIView) -> Bool {
+            if let textView = view as? ImagePasteTextView, textView.isFirstResponder { return true }
+            return view.subviews.contains(where: walk)
+        }
+        return UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .contains { !$0.isHidden && walk($0) }
     }
 
     private func tap(_ body: [String: Any]) -> HTTPResponse {
