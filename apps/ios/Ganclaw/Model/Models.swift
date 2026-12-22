@@ -119,19 +119,40 @@ struct Device: Codable, Hashable {
 
 struct ServerCapabilities: Codable, Equatable {
     var tts: Bool = false
+    var realtime: Bool = false
 
-    init(tts: Bool = false) { self.tts = tts }
+    init(tts: Bool = false, realtime: Bool = false) {
+        self.tts = tts
+        self.realtime = realtime
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         tts = try c.decodeIfPresent(Bool.self, forKey: .tts) ?? false
+        realtime = try c.decodeIfPresent(Bool.self, forKey: .realtime) ?? false
     }
+}
+
+struct RealtimeStartResponse: Codable, Equatable {
+    var sessionId: String
+    var sdp: String
+    var voice: String?
+}
+
+struct RealtimeServerEvent: Codable, Equatable {
+    var kind: String // transcript_delta | transcript_done | error | closed
+    var sessionId: String?
+    var role: String?
+    var delta: String?
+    var text: String?
+    var message: String?
+    var reason: String?
 }
 
 /// A WebSocket event from /app/v1/events.
 struct ServerEvent: Codable, Equatable {
     var read: ReadState?
-    var type: String // hello | message | job | delta | agent | agent_prefs | read | runs
+    var type: String // hello | message | job | delta | agent | agent_prefs | read | runs | realtime
     var message: AppMessage?
     var id: Int64?
     var thread: String?
@@ -140,6 +161,7 @@ struct ServerEvent: Codable, Equatable {
     var state: AgentState?
     var runs: [ActiveRun]?
     var parentIgnored: Bool? = nil
+    var realtime: RealtimeServerEvent? = nil
 }
 
 struct ActiveRun: Codable, Hashable, Identifiable {

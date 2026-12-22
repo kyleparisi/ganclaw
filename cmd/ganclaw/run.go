@@ -234,6 +234,25 @@ func cmdServe(ctx context.Context, args []string) (result error) {
 			app.TTSStream = ttsClient.SynthesizeStream
 			log.Info("server TTS enabled", "provider", cfg.TTS.Provider, "model", cfg.TTS.Model)
 		}
+		if cfg.App.Realtime.Enabled {
+			var codexP *codex.Provider
+			for _, p := range chain.Providers {
+				if cp, ok := p.(*codex.Provider); ok {
+					codexP = cp
+					break
+				}
+			}
+			if codexP != nil {
+				app.Realtime = &appchannel.RealtimeBackend{
+					Start:        codexP.StartRealtime,
+					Stop:         codexP.StopRealtime,
+					DefaultVoice: cfg.App.Realtime.Voice,
+				}
+				log.Info("app realtime voice enabled", "voice", cfg.App.Realtime.Voice)
+			} else {
+				log.Warn("app.realtime.enabled is true but codex provider is not configured; realtime disabled")
+			}
+		}
 		if err := app.Start(ctx); err != nil {
 			return err
 		}
@@ -460,14 +479,15 @@ func buildChain(ctx context.Context, cfg *config.Config, log *slog.Logger) (*pro
 			chain.Providers = append(chain.Providers, &ergoProvider{backend: p})
 		case "codex":
 			p, err := codex.New(ctx, codex.Config{
-				Bin:           cfg.Codex.Bin,
-				CodexHome:     cfg.Codex.Home,
-				Model:         cfg.Codex.Model,
-				Sandbox:       cfg.Codex.Sandbox,
-				Overrides:     codexOverrides(cfg, servers),
-				ClientVersion: version,
-				Environ:       codexEnv,
-				Logger:        log,
+				Bin:                   cfg.Codex.Bin,
+				CodexHome:             cfg.Codex.Home,
+				Model:                 cfg.Codex.Model,
+				Sandbox:               cfg.Codex.Sandbox,
+				Overrides:             codexOverrides(cfg, servers),
+				ClientVersion:         version,
+				Environ:               codexEnv,
+				Logger:                log,
+				EnableExperimentalAPI: cfg.App.Enabled() && cfg.App.Realtime.Enabled,
 			})
 			if err != nil {
 				closeAll()

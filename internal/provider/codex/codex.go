@@ -59,6 +59,12 @@ type Config struct {
 	// a minute to answer on a cold start (it opens its large state
 	// databases first), so keep this generous. Default 3 minutes.
 	InitTimeout time.Duration
+	// EnableExperimentalAPI opts into codex app-server's experimental API
+	// capability (required for thread/realtime/* WebRTC voice sessions).
+	EnableExperimentalAPI bool
+	// MaxRealtimeDuration bounds how long an active realtime voice session may
+	// stay open before automatic cleanup; default 2 hours.
+	MaxRealtimeDuration time.Duration
 }
 
 // initWaitLogEvery is how often start logs while codex hasn't answered
@@ -74,12 +80,13 @@ type Provider struct {
 	// short or make new turns wait.
 	gate sync.RWMutex
 
-	mu     sync.Mutex
-	srv    *server
-	turns  map[string]*turnState // active turn per thread ID
-	stale  bool                  // a turn was cancelled; its commands may still run
-	idle   *time.Timer
-	closed bool // Close was called
+	mu       sync.Mutex
+	srv      *server
+	turns    map[string]*turnState       // active turn per thread ID
+	realtime map[string]*realtimeSession // active realtime voice session per thread ID
+	stale    bool                        // a turn was cancelled; its commands may still run
+	idle     *time.Timer
+	closed   bool // Close was called
 }
 
 // server is one app-server process. Its loaded, exit and stopped fields
@@ -143,10 +150,14 @@ func New(ctx context.Context, cfg Config) (*Provider, error) {
 	if cfg.InitTimeout <= 0 {
 		cfg.InitTimeout = 3 * time.Minute
 	}
+	if cfg.MaxRealtimeDuration <= 0 {
+		cfg.MaxRealtimeDuration = 2 * time.Hour
+	}
 	p := &Provider{
-		cfg:   cfg,
-		log:   logx.OrDiscard(cfg.Logger).With("provider", "codex"),
-		turns: map[string]*turnState{},
+		cfg:      cfg,
+		log:      logx.OrDiscard(cfg.Logger).With("provider", "codex"),
+		turns:    map[string]*turnState{},
+		realtime: map[string]*realtimeSession{},
 	}
 	srv, err := p.start(ctx)
 	if err != nil {
@@ -237,9 +248,13 @@ func (p *Provider) initialize(ctx context.Context, srv *server) (initializeRespo
 	}()
 
 	var init initializeResponse
-	err := srv.rpc.call(ctx, "initialize", initializeParams{
+	params := initializeParams{
 		ClientInfo: clientInfo{Name: "ganclaw", Title: "ganclaw", Version: p.cfg.ClientVersion},
-	}, &init)
+	}
+	if p.cfg.EnableExperimentalAPI {
+		params.Capabilities = &clientCapabilities{ExperimentalAPI: true}
+	}
+	err := srv.rpc.call(ctx, "initialize", params, &init)
 	if errors.Is(err, context.DeadlineExceeded) {
 		err = fmt.Errorf("no reply after %s: %w", time.Since(started).Round(time.Second), err)
 	}
@@ -289,7 +304,7 @@ func (p *Provider) Warm(ctx context.Context, req provider.Request) (string, erro
 		p.gate.RUnlock()
 		return "", fmt.Errorf("%w: codex app-server exited: %v", provider.ErrUnavailable, p.exitErr(srv))
 	}
-	if req.Session != "" && p.turn(req.Session) != nil {
+	if req.Session != "" && (p.turn(req.Session) != nil || p.realtimeSession(req.Session) != nil) {
 		p.gate.RUnlock()
 		return req.Session, nil
 	}
@@ -319,6 +334,10 @@ func (p *Provider) run(ctx context.Context, srv *server, req provider.Request) (
 	if p.turns[threadID] != nil {
 		p.mu.Unlock()
 		return provider.Result{}, fmt.Errorf("codex thread %s already has an active turn", threadID)
+	}
+	if p.realtime[threadID] != nil {
+		p.mu.Unlock()
+		return provider.Result{}, fmt.Errorf("codex thread %s has an active voice session; end voice mode before sending a text message", threadID)
 	}
 	p.turns[threadID] = ts
 	p.mu.Unlock()
@@ -549,6 +568,10 @@ func (p *Provider) handleNotification(method string, params json.RawMessage) {
 		if json.Unmarshal(params, &n) == nil {
 			p.log.Warn("codex error", "thread", n.ThreadID, "code", n.Error.Code(), "err", n.Error.Message, "will_retry", n.WillRetry)
 		}
+	case "thread/realtime/started", "thread/realtime/sdp",
+		"thread/realtime/transcript/delta", "thread/realtime/transcript/done",
+		"thread/realtime/error", "thread/realtime/closed":
+		p.handleRealtimeNotification(method, params)
 	}
 }
 

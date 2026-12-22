@@ -46,8 +46,9 @@ struct APIClient {
         return try JSON.decoder.decode(T.self, from: data)
     }
 
-    private func sendJSON<T: Decodable, B: Encodable>(_ method: String, _ path: String, body: B, as t: T.Type) async throws -> T {
+    private func sendJSON<T: Decodable, B: Encodable>(_ method: String, _ path: String, body: B, as t: T.Type, timeout: TimeInterval? = nil) async throws -> T {
         var r = request(method, path)
+        if let timeout { r.timeoutInterval = timeout }
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.httpBody = try JSON.encoder.encode(body)
         return try await send(r, as: t)
@@ -166,6 +167,33 @@ struct APIClient {
         struct R: Decodable { var ok: Bool }
         _ = try await sendJSON("POST", "/app/v1/threads/\(escape(agent))/warm",
                                body: Body(driveMode: driveMode ? true : nil), as: R.self)
+    }
+
+    func startRealtime(agent: String, sdp: String, voice: String? = nil, shortAnswers: Bool = true) async throws -> RealtimeStartResponse {
+        struct Body: Encodable {
+            var sdp: String
+            var voice: String?
+            var shortAnswers: Bool?
+        }
+        return try await sendJSON(
+            "POST",
+            "/app/v1/threads/\(escape(agent))/realtime/start",
+            body: Body(sdp: sdp, voice: voice, shortAnswers: shortAnswers ? true : nil),
+            as: RealtimeStartResponse.self,
+            timeout: 35
+        )
+    }
+
+    func stopRealtime(agent: String, sessionID: String? = nil) async throws {
+        struct Body: Encodable { var sessionId: String? }
+        struct R: Decodable { var ok: Bool }
+        _ = try await sendJSON(
+            "POST",
+            "/app/v1/threads/\(escape(agent))/realtime/stop",
+            body: Body(sessionId: sessionID),
+            as: R.self,
+            timeout: 10
+        )
     }
 
     func openItems(done: Bool) async throws -> [OpenItem] {

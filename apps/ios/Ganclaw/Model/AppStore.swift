@@ -42,6 +42,10 @@ final class AppStore {
     @ObservationIgnored var synthesizeTTS: ((String) async throws -> Data)?
     /// Overridable in tests to observe session pre-warm requests deterministically.
     @ObservationIgnored var warmThread: ((String, Bool) async -> Void)?
+    /// Overridable in tests to drive WebRTC realtime session signaling deterministically.
+    @ObservationIgnored var startRealtimeSession: ((String, String, Bool) async throws -> RealtimeStartResponse)?
+    @ObservationIgnored var stopRealtimeSession: ((String, String?) async -> Void)?
+    @ObservationIgnored private var realtimeGeneration = 0
     /// Overridable in tests to inject a custom URLSession-backed APIClient.
     @ObservationIgnored var makeClient: (URL, String) -> APIClient = { APIClient(baseURL: $0, token: $1) }
 
@@ -735,15 +739,28 @@ final class AppStore {
     func startDrive(_ agent: String?) async {
         guard let agent = agent ?? state.sortedAgents.first?.name else { return }
         stopSpeaking()
+        stopActiveRealtime(notifyServer: true)
         send(.driveStart(agent))
+        if state.serverRealtimeAvailable || startRealtimeSession != nil {
+            let startedLive = await startRealtimeDrive(agent)
+            if startedLive {
+                if state.drive.active { Task { await loadThread(agent) } }
+                return
+            }
+            guard state.drive.active, state.drive.agent == agent else { return }
+        }
+        await startClassicDrive(agent)
+    }
+
+    private func startClassicDrive(_ agent: String) async {
         warmDriveAgent(agent)
         do {
             try await platform.speech.requestAccess()
-            guard state.drive.active else { return }
+            guard state.drive.active, state.drive.agent == agent, !state.drive.liveRealtime else { return }
             if !state.drive.muted { try listen() }
             platform.device.setIdleTimerDisabled(true)
         } catch {
-            guard state.drive.active else { return }
+            guard state.drive.active, state.drive.agent == agent else { return }
             send(.driveError(describe(error)))
         }
         if state.drive.active {
@@ -751,10 +768,124 @@ final class AppStore {
         }
     }
 
+    private func startRealtimeDrive(_ agent: String) async -> Bool {
+        guard state.drive.active, state.drive.agent == agent else { return false }
+        platform.speech.stopListening()
+        stopSpeaking()
+        platform.speech.relinquishAudioSession()
+        realtimeGeneration += 1
+        let gen = realtimeGeneration
+        send(.driveRealtimeMode(true, sessionID: nil))
+        send(.drivePhase(.thinking))
+        do {
+            try await platform.realtime.requestAccess()
+            guard state.drive.active, state.drive.agent == agent, realtimeGeneration == gen else {
+                if realtimeGeneration == gen { stopActiveRealtime(notifyServer: false) }
+                return false
+            }
+            let short = state.drive.shortAnswers
+            try await platform.realtime.start({ [weak self] offerSDP in
+                guard let self, self.realtimeGeneration == gen else { throw RealtimeError.cancelled }
+                let resp: RealtimeStartResponse
+                if let custom = self.startRealtimeSession {
+                    resp = try await custom(agent, offerSDP, short)
+                } else if let client = self.client {
+                    resp = try await client.startRealtime(agent: agent, sdp: offerSDP, shortAnswers: short)
+                } else {
+                    throw APIError(status: 0, code: "offline", message: "Not connected to server.")
+                }
+                guard self.realtimeGeneration == gen else {
+                    self.notifyServerStopRealtime(agent: agent, sessionID: resp.sessionId)
+                    throw RealtimeError.cancelled
+                }
+                self.send(.driveRealtimeMode(true, sessionID: resp.sessionId))
+                return resp.sdp
+            }, { [weak self] phase in
+                guard let self, self.state.drive.active, self.state.drive.liveRealtime, self.realtimeGeneration == gen else { return }
+                switch phase {
+                case .connecting:
+                    self.send(.drivePhase(.thinking))
+                case .listening:
+                    self.send(.drivePhase(.listening))
+                case .thinking:
+                    self.send(.drivePhase(.thinking))
+                case .speaking:
+                    self.send(.drivePhase(.speaking))
+                case .disconnected(let reason):
+                    self.handleRealtimeDropped(agent: agent, reason: reason, notifyServer: true)
+                }
+            })
+            guard state.drive.active, state.drive.agent == agent, realtimeGeneration == gen else {
+                if realtimeGeneration == gen { stopActiveRealtime(notifyServer: true) }
+                return false
+            }
+            platform.realtime.setMuted(state.drive.muted)
+            platform.device.setIdleTimerDisabled(true)
+            send(.drivePhase(.listening))
+            return true
+        } catch {
+            if realtimeGeneration == gen {
+                stopActiveRealtime(notifyServer: true)
+            }
+            return false
+        }
+    }
+
+    private func handleRealtimeDropped(agent: String, reason: String?, notifyServer: Bool) {
+        stopActiveRealtime(notifyServer: notifyServer)
+        // Clear any pending realtime question so classic speakIfDriveReply does
+        // not double-speak a transcript that was already partially spoken live.
+        send(.driveClearPendingReply)
+        guard state.drive.active, state.drive.agent == agent else { return }
+        if let reason, !reason.isEmpty {
+            send(.driveError(reason))
+        }
+        Task { await startClassicDrive(agent) }
+    }
+
+    private func stopActiveRealtime(notifyServer: Bool) {
+        realtimeGeneration += 1
+        let prevAgent = state.drive.agent
+        let prevSession = state.drive.realtimeSessionID
+        let wasLive = state.drive.liveRealtime
+        if wasLive {
+            platform.realtime.stop()
+            send(.driveRealtimeMode(false, sessionID: nil))
+            // Only notify the server when we actually received a session ID so a
+            // failed start never stops another device's call on the same agent.
+            if notifyServer, let prevAgent, let prevSession, !prevSession.isEmpty {
+                notifyServerStopRealtime(agent: prevAgent, sessionID: prevSession)
+            }
+        }
+    }
+
+    private func notifyServerStopRealtime(agent: String, sessionID: String?) {
+        if let custom = stopRealtimeSession {
+            Task { await custom(agent, sessionID) }
+            return
+        }
+        guard let client else { return }
+        Task { try? await client.stopRealtime(agent: agent, sessionID: sessionID) }
+    }
+
     func selectDriveAgent(_ agent: String) {
         cancelPrefetchedTTS()
+        let isActive = state.drive.active
+        let shouldUseRealtime = isActive && (state.drive.liveRealtime || state.serverRealtimeAvailable || startRealtimeSession != nil)
+        stopActiveRealtime(notifyServer: true)
         send(.driveAgent(agent))
-        warmDriveAgent(agent)
+        if shouldUseRealtime {
+            platform.speech.stopListening()
+            stopSpeaking()
+            Task {
+                let ok = await startRealtimeDrive(agent)
+                if !ok, state.drive.active, state.drive.agent == agent {
+                    await startClassicDrive(agent)
+                }
+            }
+        } else if isActive {
+            warmDriveAgent(agent)
+        }
         Task { await loadThread(agent) }
     }
 
@@ -769,6 +900,7 @@ final class AppStore {
 
     func exitDrive() {
         announcements = []
+        stopActiveRealtime(notifyServer: true)
         platform.speech.stopListening()
         stopSpeaking()
         platform.device.setIdleTimerDisabled(false)
@@ -777,6 +909,10 @@ final class AppStore {
 
     func setDriveMuted(_ muted: Bool) {
         send(.driveMuted(muted))
+        if state.drive.liveRealtime {
+            platform.realtime.setMuted(muted)
+            return
+        }
         if muted {
             platform.speech.stopListening()
         } else {
@@ -786,11 +922,16 @@ final class AppStore {
 
     func repeatLastAnswer() {
         guard state.drive.active, let a = state.drive.lastAnswer else { return }
+        if state.drive.liveRealtime { return }
         send(.drivePhase(.speaking))
         speak(a) { [weak self] in self?.spokeReply() }
     }
 
     func stopDriveSpeaking() {
+        if state.drive.liveRealtime {
+            platform.realtime.interrupt()
+            return
+        }
         announcements = []
         stopSpeaking()
         if state.drive.active, state.drive.phase == .speaking {
@@ -831,7 +972,7 @@ final class AppStore {
     /// reports, background work) aren't answers to the question.
     private func speakIfDriveReply(_ m: AppMessage) {
         let d = state.drive
-        guard d.active, m.thread == d.agent, m.role != .user, m.status != .streaming, (m.job ?? "").isEmpty,
+        guard d.active, !d.liveRealtime, m.thread == d.agent, m.role != .user, m.status != .streaming, (m.job ?? "").isEmpty,
               m.id > d.askedAfter, d.lastQuestion != nil, d.lastAnswer == nil else { return }
         let (spoken, details) = m.spokenPart
         let answer = spoken.isEmpty ? "Done." : spoken
@@ -844,7 +985,7 @@ final class AppStore {
     /// conversation is free (not while thinking about or speaking a reply).
     private func announceIfBackgroundResult(_ m: AppMessage) {
         let d = state.drive
-        guard d.active, m.thread == d.agent, m.role != .user, m.status != .streaming,
+        guard d.active, !d.liveRealtime, m.thread == d.agent, m.role != .user, m.status != .streaming,
               m.job == AppMessage.backgroundJob, announced.insert(m.id).inserted else { return }
         let spoken = m.spokenPart.spoken
         announcements.append(Announcement(thread: m.thread, id: m.id, text: spoken.isEmpty || spoken.count > 400
@@ -881,15 +1022,56 @@ final class AppStore {
         if e.type == "delta", let id = e.id, let thread = e.thread {
             prefetchDriveTTS(id: id, thread: thread, text: e.text ?? "")
         }
+        if e.type == "realtime", let rt = e.realtime, e.thread == state.drive.agent,
+           state.drive.active, state.drive.liveRealtime {
+            handleRealtimeEvent(rt)
+        }
         if (e.type == "message" || e.type == "job"), let m = e.message {
             notifyIfIncoming(m)
             if e.type == "message" {
+                if state.drive.active, state.drive.liveRealtime, m.thread == state.drive.agent, m.role != .user {
+                    Task { await markRead(m.thread, through: m.id, heard: true) }
+                }
                 speakIfDriveReply(m)
                 announceIfBackgroundResult(m)
                 if m.status != .streaming, prefetchedTTS?.thread == m.thread, prefetchedTTS?.messageID == m.id {
                     cancelPrefetchedTTS()
                 }
             }
+        }
+    }
+
+    private func handleRealtimeEvent(_ rt: RealtimeServerEvent) {
+        // Ignore realtime events until this session has a confirmed ID and only
+        // accept events belonging to that exact session.
+        guard let activeID = state.drive.realtimeSessionID, !activeID.isEmpty,
+              rt.sessionId == activeID else {
+            return
+        }
+        switch rt.kind {
+        case "transcript_delta":
+            if let role = rt.role, let delta = rt.delta, !delta.isEmpty {
+                send(.driveRealtimeTranscriptDelta(role: role, delta: delta))
+            }
+        case "transcript_done":
+            if let role = rt.role, let text = rt.text, !text.isEmpty {
+                send(.driveRealtimeTranscriptDone(role: role, text: text))
+            }
+        case "error":
+            if let msg = rt.message, !msg.isEmpty {
+                send(.driveError(msg))
+            }
+        case "closed":
+            guard let agent = state.drive.agent else {
+                stopActiveRealtime(notifyServer: false)
+                return
+            }
+            let reason = (rt.reason != nil && !rt.reason!.isEmpty && rt.reason != "stopped by client")
+                ? "Live voice ended: \(rt.reason!)"
+                : nil
+            handleRealtimeDropped(agent: agent, reason: reason, notifyServer: false)
+        default:
+            break
         }
     }
 

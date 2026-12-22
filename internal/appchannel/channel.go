@@ -49,8 +49,11 @@ type Channel struct {
 	// set, handleTTS prefers it over TTS so chunks reach clients without
 	// waiting for the full upstream clip to buffer.
 	TTSStream func(context.Context, string) (tts.Stream, error)
-	Agents    map[string]agent.Agent
-	Store     *store.Store
+	// Realtime negotiates live WebRTC voice sessions over Codex realtime v3.
+	// Nil when disabled.
+	Realtime *RealtimeBackend
+	Agents   map[string]agent.Agent
+	Store    *store.Store
 	// Submit queues a turn, typically (*router.Router).Submit.
 	Submit func(router.Message) bool
 	// Warm queues a silent session pre-warm, typically (*router.Router).Warm. Optional.
@@ -76,16 +79,19 @@ type Channel struct {
 	// PairTTL is how long a pairing code works; default 10m.
 	PairTTL time.Duration
 
-	pushSlots chan struct{}
-	once      sync.Once
-	log       *slog.Logger
-	hub       *hub
-	mu        sync.Mutex
-	agentsMu  sync.RWMutex
-	sendMu    sync.Mutex // serializes app inbox insertion and submission
-	state     map[string]AgentState
-	driveMode map[string]bool
-	codes     map[string]pairCode
+	pushSlots        chan struct{}
+	once             sync.Once
+	log              *slog.Logger
+	hub              *hub
+	mu               sync.Mutex
+	agentsMu         sync.RWMutex
+	sendMu           sync.Mutex // serializes app inbox insertion and submission
+	state            map[string]AgentState
+	driveMode        map[string]bool
+	codes            map[string]pairCode
+	realtimeSessions map[string]activeRealtime
+	realtimeLocks    map[string]*sync.Mutex
+	realtimeSeq      uint64
 }
 
 // AgentState is what an agent is doing, for the inbox.
@@ -117,6 +123,8 @@ func (c *Channel) setup() {
 		c.state = map[string]AgentState{}
 		c.driveMode = map[string]bool{}
 		c.codes = map[string]pairCode{}
+		c.realtimeSessions = map[string]activeRealtime{}
+		c.realtimeLocks = map[string]*sync.Mutex{}
 	})
 }
 
@@ -250,7 +258,7 @@ func ChatKey(agentName string) string { return "app:" + agentName }
 // Event is pushed to every connected client.
 type Event struct {
 	Read    *store.AppReadState `json:"read,omitempty"`
-	Type    string              `json:"type"` // message | job | delta | agent | agent_prefs | read | runs
+	Type    string              `json:"type"` // message | job | delta | agent | agent_prefs | read | runs | realtime
 	Message *store.AppMessage   `json:"message,omitempty"`
 	// Delta events carry the whole streamed text so far, so a client that
 	// missed one loses nothing.
@@ -261,6 +269,7 @@ type Event struct {
 	State         *AgentState         `json:"state,omitempty"`
 	ParentIgnored *bool               `json:"parent_ignored,omitempty"`
 	Runs          *[]router.ActiveRun `json:"runs,omitempty"`
+	Realtime      *RealtimeEvent      `json:"realtime,omitempty"`
 }
 
 // PublishParentIgnored broadcasts a direct report's updated parent_ignored

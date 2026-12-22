@@ -5,6 +5,10 @@ options:
     iOS: "17.0"
     macOS: "14.0"
   createIntermediateGroups: true
+packages:
+  WebRTC:
+    url: https://github.com/stasel/WebRTC
+    exactVersion: 159.0.0
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -19,6 +23,9 @@ targets:
     platform: iOS
     sources:
       - path: Ganclaw
+    dependencies:
+      - package: WebRTC
+        product: WebRTC
     configFiles:
       Debug: Push.xcconfig
       Release: Push.xcconfig
@@ -69,6 +76,9 @@ targets:
           - DriveView.swift
       - path: Ganclaw/Assets.xcassets
       - path: GanclawMac
+    dependencies:
+      - package: WebRTC
+        product: WebRTC
     preBuildScripts:
       - name: Generate capability declarations
         script: |

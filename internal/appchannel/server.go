@@ -55,6 +55,8 @@ func (c *Channel) Handler(version string) http.Handler {
 	auth.HandleFunc("POST /app/v1/threads/{agent}/stop", c.handleStop)
 	auth.HandleFunc("POST /app/v1/threads/{agent}/reset", c.handleReset)
 	auth.HandleFunc("POST /app/v1/threads/{agent}/warm", c.handleWarm)
+	auth.HandleFunc("POST /app/v1/threads/{agent}/realtime/start", c.handleRealtimeStart)
+	auth.HandleFunc("POST /app/v1/threads/{agent}/realtime/stop", c.handleRealtimeStop)
 	auth.HandleFunc("POST /app/v1/threads/{agent}/files", c.handleUpload)
 	auth.HandleFunc("GET /app/v1/files/{id}", c.handleFile)
 	openitems.RegisterWithHooks(auth, "/app/v1/open-items", c.Store, c.OpenItemHooks)
@@ -176,13 +178,17 @@ func (c *Channel) handlePair(w http.ResponseWriter, r *http.Request) {
 // AppCapabilities advertises optional server features to paired devices so
 // clients avoid requests for unconfigured capabilities.
 type AppCapabilities struct {
-	TTS bool `json:"tts"`
+	TTS      bool `json:"tts"`
+	Realtime bool `json:"realtime"`
 }
 
 func (c *Channel) handleMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"device":       r.Context().Value(ctxKey{}),
-		"capabilities": AppCapabilities{TTS: c.TTS != nil || c.TTSStream != nil},
+		"device": r.Context().Value(ctxKey{}),
+		"capabilities": AppCapabilities{
+			TTS:      c.TTS != nil || c.TTSStream != nil,
+			Realtime: c.realtimeEnabled(),
+		},
 	})
 }
 

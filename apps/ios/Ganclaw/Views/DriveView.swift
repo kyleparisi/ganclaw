@@ -200,7 +200,7 @@ struct DriveView: View {
             if d.phase == .speaking {
                 roundButton("Stop", icon: "stop.fill", id: "drive.stop") { store.stopDriveSpeaking() }
             } else {
-                roundButton("Repeat", icon: "arrow.counterclockwise", id: "drive.repeat", enabled: d.lastAnswer != nil) { store.repeatLastAnswer() }
+                roundButton("Repeat", icon: "arrow.counterclockwise", id: "drive.repeat", enabled: !d.liveRealtime && d.lastAnswer != nil) { store.repeatLastAnswer() }
             }
             Spacer()
             CButton("drive.mute") { store.setDriveMuted(!d.muted) } label: {
@@ -252,6 +252,11 @@ struct DriveView: View {
 
     private func subtitle(_ d: DriveState) -> String {
         if d.muted { return "Mic paused · tap Resume to talk" }
+        if d.liveRealtime {
+            return d.phase == .speaking
+                ? "Live voice · speak anytime to interrupt"
+                : "Live voice · talk naturally"
+        }
         guard d.phase == .speaking else { return "Always listening · just talk" }
         // Recognition pauses while TTS speaks so the mic doesn't hear replies.
         return "Your turn when it's done · tap Stop to skip"

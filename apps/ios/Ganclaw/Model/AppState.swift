@@ -119,6 +119,8 @@ struct DriveState: Codable, Equatable {
     var agent: String?
     var muted = false
     var shortAnswers = true
+    var liveRealtime = false
+    var realtimeSessionID: String?
     var phase: DrivePhase = .idle
     /// Live transcript of what the user is saying.
     var heard = ""
@@ -154,6 +156,7 @@ struct AppState: Codable, Equatable {
     var drive = DriveState()
     var speechPreferences = SpeechPreferences()
     var serverTTSAvailable = false
+    var serverRealtimeAvailable = false
     var predictiveText = true
 
     var toast: String?
@@ -373,6 +376,10 @@ struct AppState: Codable, Equatable {
         case driveHeard(String)
         case driveAsked(String, after: Int64)
         case driveAnswered(String, details: Bool)
+        case driveRealtimeMode(Bool, sessionID: String?)
+        case driveRealtimeTranscriptDelta(role: String, delta: String)
+        case driveRealtimeTranscriptDone(role: String, text: String)
+        case driveClearPendingReply
         case driveError(String?)
 
         case toast(String?)
@@ -384,7 +391,9 @@ struct AppState: Codable, Equatable {
     mutating func apply(_ action: Action) {
         switch action {
         case .speechPreferences(let preferences): speechPreferences = preferences
-        case .serverCapabilitiesLoaded(let capabilities): serverTTSAvailable = capabilities.tts
+        case .serverCapabilitiesLoaded(let capabilities):
+            serverTTSAvailable = capabilities.tts
+            serverRealtimeAvailable = capabilities.realtime
         case .predictiveText(let enabled): predictiveText = enabled
         case let .pairFields(server, code):
             pairing.server = server
@@ -580,6 +589,29 @@ struct AppState: Codable, Equatable {
             drive.lastAnswer = a
             drive.detailsSaved = details
             drive.phase = .speaking
+            drive.heard = ""
+        case let .driveRealtimeMode(on, sessionID):
+            drive.liveRealtime = on
+            drive.realtimeSessionID = sessionID
+            if on { drive.error = nil }
+        case let .driveRealtimeTranscriptDelta(role, delta):
+            if role == "user" {
+                drive.heard += delta
+            } else if role == "assistant" {
+                drive.lastAnswer = (drive.lastAnswer ?? "") + delta
+                drive.heard = ""
+            }
+        case let .driveRealtimeTranscriptDone(role, text):
+            if role == "user" {
+                drive.lastQuestion = text
+                drive.lastAnswer = nil
+                drive.heard = ""
+            } else if role == "assistant" {
+                drive.lastAnswer = text
+                drive.heard = ""
+            }
+        case .driveClearPendingReply:
+            drive.lastQuestion = nil
             drive.heard = ""
         case .driveError(let e):
             drive.error = e

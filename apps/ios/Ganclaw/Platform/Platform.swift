@@ -14,6 +14,7 @@ import Foundation
 @MainActor
 struct Platform {
     var speech: SpeechClient
+    var realtime: RealtimeClient = .inert
     var recorder: RecorderClient
     var pasteboard: PasteboardClient
     var keychain: KeychainClient
@@ -23,6 +24,7 @@ struct Platform {
     static func live(check: CapabilityCheck = .live) -> Platform {
         Platform(
             speech: .live(check: check),
+            realtime: .live(check: check),
             recorder: .live(check: check),
             pasteboard: .live,
             keychain: .live,
@@ -30,6 +32,28 @@ struct Platform {
             device: .live(check: check)
         )
     }
+}
+
+/// Phase reported by an active WebRTC realtime voice session.
+enum RealtimePhase: Equatable, Sendable {
+    case connecting
+    case listening
+    case thinking
+    case speaking
+    case disconnected(String?)
+}
+
+/// Live full-duplex WebRTC voice client brokered via Codex realtime v3.
+@MainActor
+struct RealtimeClient {
+    var requestAccess: () async throws -> Void
+    var start: (
+        _ negotiate: @escaping @MainActor (_ offerSDP: String) async throws -> String,
+        _ onPhase: @escaping @MainActor (RealtimePhase) -> Void
+    ) async throws -> Void
+    var setMuted: (Bool) -> Void
+    var interrupt: () -> Void = {}
+    var stop: () -> Void
 }
 
 /// Drive mode: listen continuously, pause recognition while replies speak so
@@ -46,6 +70,8 @@ struct SpeechClient {
     /// fails synchronously or asynchronously so the caller can fall back to `speak`.
     var playAudio: (_ data: Data, _ done: @escaping @MainActor (_ succeeded: Bool) -> Void) -> Void = { _, done in done(false) }
     var stopSpeaking: () -> Void
+    /// Cancels any pending delayed audio-session deactivation so WebRTC can take ownership cleanly.
+    var relinquishAudioSession: () -> Void = {}
     var voices: () -> [SpeechVoice] = { [] }
     var loadPreferences: () -> SpeechPreferences = { SpeechPreferences() }
     var savePreferences: (SpeechPreferences) -> Void = { _ in }
@@ -88,7 +114,13 @@ extension Platform {
     /// Does nothing and stores nothing; override the parts a test needs,
     /// e.g. `var p = Platform.inert; p.pasteboard.setString = { copied = $0 }`.
     static var inert: Platform {
-        Platform(speech: .inert, recorder: .inert, pasteboard: .inert, keychain: .inert, device: .inert)
+        Platform(speech: .inert, realtime: .inert, recorder: .inert, pasteboard: .inert, keychain: .inert, device: .inert)
+    }
+}
+
+extension RealtimeClient {
+    static var inert: RealtimeClient {
+        RealtimeClient(requestAccess: {}, start: { _, _ in }, setMuted: { _ in }, interrupt: {}, stop: {})
     }
 }
 
