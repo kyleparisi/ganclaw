@@ -268,4 +268,157 @@ final class CoreTests: XCTestCase {
         // Window extending off display edge must reject fast crop.
         XCTAssertFalse(Guardrails.canFastCropWindow(targetFrame: RectDTO(x: 1000, y: 100, width: 800, height: 600), targetLayer: 0, windowsAbove: [], display: display))
     }
+
+    func testFastCommandRouterParsesZeroLLMCommandsAndRejectsMultiStep() {
+        let s1 = FastCommandRouter.parse("Hey Ganclaw, can you scroll down please?")
+        XCTAssertEqual(s1?.scrollDirection, .down)
+        if case .steps(let steps, _) = s1?.command {
+            XCTAssertEqual(steps.first?.action, "scroll")
+            XCTAssertLessThan(steps.first?.dy ?? 0, 0)
+        } else {
+            XCTFail("expected scroll steps")
+        }
+
+        // Follow-up "a little more" repeats remembered scroll direction.
+        let s2 = FastCommandRouter.parse("a little more", lastScroll: .down)
+        XCTAssertEqual(s2?.scrollDirection, .down)
+        XCTAssertNil(FastCommandRouter.parse("a little more", lastScroll: nil))
+
+        // Open app resolves aliases and rejects multi-clause instructions.
+        let open1 = FastCommandRouter.parse("open chrome")
+        XCTAssertEqual(open1?.command, .openApp(name: "Google Chrome", summary: "Opened Google Chrome"))
+        XCTAssertNil(FastCommandRouter.parse("open chrome and search for weather"))
+
+        // Shortcuts and chords.
+        let sc = FastCommandRouter.parse("new tab")
+        if case .steps(let steps, _) = sc?.command {
+            XCTAssertEqual(steps.first?.key, "t")
+            XCTAssertEqual(steps.first?.modifiers, ["cmd"])
+        } else {
+            XCTFail("expected shortcut step")
+        }
+
+        let chord = FastCommandRouter.parse("press command shift t")
+        if case .steps(let steps, _) = chord?.command {
+            XCTAssertEqual(steps.first?.key, "t")
+            XCTAssertEqual(steps.first?.modifiers, ["cmd", "shift"])
+        } else {
+            XCTFail("expected chord step")
+        }
+
+        // Type preserves original casing; natural "write ..." falls through to LLM.
+        let typed = FastCommandRouter.parse("type Hello World!")
+        if case .steps(let steps, _) = typed?.command {
+            XCTAssertEqual(steps.first?.action, "type")
+            XCTAssertEqual(steps.first?.text, "Hello World!")
+        } else {
+            XCTFail("expected type step")
+        }
+        XCTAssertNil(FastCommandRouter.parse("write an email to alex saying hello"))
+        XCTAssertNil(FastCommandRouter.parse("pause"))
+
+        // Click text strips "the" and trailing "button".
+        let click = FastCommandRouter.parse("click the Reply button")
+        XCTAssertEqual(click?.command, .clickText(query: "Reply", clickAction: "click", summary: "Clicked \"Reply\""))
+
+        let dbl = FastCommandRouter.parse("double click Inbox")
+        XCTAssertEqual(dbl?.command, .clickText(query: "Inbox", clickAction: "double_click", summary: "Double-clicked \"Inbox\""))
+        XCTAssertNil(FastCommandRouter.parse("click Reply and type thanks"))
+    }
+
+    func testOCRMatcherConvertsVisionBottomLeftToScreenTopLeftAndRejectsAmbiguity() {
+        let frame = RectDTO(x: 100, y: 50, width: 1000, height: 800)
+        // Vision origin is bottom-left: y=0.80..0.85 -> midY bottom-left=0.825 -> top-left=0.175 -> screenY = 50 + 140 = 190
+        let obs: [OCRObservation] = [
+            OCRObservation(text: "Reply", x: 0.20, y: 0.80, width: 0.10, height: 0.05, confidence: 0.92),
+            OCRObservation(text: "Save", x: 0.10, y: 0.10, width: 0.08, height: 0.04, confidence: 0.90),
+            OCRObservation(text: "Save", x: 0.50, y: 0.10, width: 0.08, height: 0.04, confidence: 0.90),
+            OCRObservation(text: "Delete", x: 0.10, y: 0.20, width: 0.08, height: 0.04, confidence: 0.92),
+            OCRObservation(text: "Delete", x: 0.50, y: 0.20, width: 0.08, height: 0.04, confidence: 0.40),
+            OCRObservation(text: "Don't Send", x: 0.60, y: 0.20, width: 0.14, height: 0.04, confidence: 0.95),
+            OCRObservation(text: "File Edit View History", x: 0.05, y: 0.90, width: 0.30, height: 0.04, confidence: 0.95),
+            OCRObservation(text: "WeakMatch", x: 0.30, y: 0.30, width: 0.10, height: 0.04, confidence: 0.20),
+        ]
+
+        let hit = OCRMatcher.match(query: "reply", in: obs, captureFrame: frame)
+        XCTAssertNotNil(hit)
+        XCTAssertEqual(hit!.point.x, 350.0, accuracy: 0.5)
+        XCTAssertEqual(hit!.point.y, 190.0, accuracy: 0.5)
+
+        // Duplicate "Save" is ambiguous -> nil.
+        XCTAssertNil(OCRMatcher.match(query: "Save", in: obs, captureFrame: frame))
+        // Low-confidence duplicate "Delete" must STILL count as ambiguous -> nil.
+        XCTAssertNil(OCRMatcher.match(query: "Delete", in: obs, captureFrame: frame))
+        // Never substring-match "Send" against "Don't Send" or "Edit" inside a toolbar line.
+        XCTAssertNil(OCRMatcher.match(query: "Send", in: obs, captureFrame: frame))
+        XCTAssertNil(OCRMatcher.match(query: "Edit", in: obs, captureFrame: frame))
+        // Low confidence -> ignored.
+        XCTAssertNil(OCRMatcher.match(query: "WeakMatch", in: obs, captureFrame: frame))
+    }
+
+    func testGeminiLiveProtocolSetupCoordinatesAndEventParsing() throws {
+        let setupData = try GeminiLiveProtocol.buildSetupMessage(model: "gemini-4-live", resumptionHandle: "h123")
+        let setupObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: setupData) as? [String: Any])
+        let setup = try XCTUnwrap(setupObj["setup"] as? [String: Any])
+        XCTAssertEqual(setup["model"] as? String, "models/gemini-4-live")
+        let tools = try XCTUnwrap(setup["tools"] as? [[String: Any]])
+        let decls = try XCTUnwrap(tools.first?["functionDeclarations"] as? [[String: Any]])
+        XCTAssertNil(decls.first?["behavior"])
+
+        let frame = RectDTO(x: 100, y: 20, width: 1000, height: 500)
+        let pt = try XCTUnwrap(GeminiLiveProtocol.normalizedToScreenPoint(xNorm: 500, yNorm: 200, captureFrame: frame))
+        XCTAssertEqual(pt.x, 600.0, accuracy: 0.1)
+        XCTAssertEqual(pt.y, 120.0, accuracy: 0.1)
+        // Out-of-range normalized coords must be rejected instead of clamped to window corners.
+        XCTAssertNil(GeminiLiveProtocol.normalizedToScreenPoint(xNorm: -10, yNorm: 200, captureFrame: frame))
+        XCTAssertNil(GeminiLiveProtocol.normalizedToScreenPoint(xNorm: 1200, yNorm: 200, captureFrame: frame))
+
+        // Malformed tool call steps or unknown tool names record a decodeError instead of empty ok.
+        let badToolJSON = Data(#"{"toolCall":{"functionCalls":[{"id":"c2","name":"other","args":{}},{"id":"c3","name":"desktop","args":{"steps":[{"action":"wait","ms":"bad"}]}}]}}"#.utf8)
+        let badEv = try GeminiLiveProtocol.parseServerEvent(from: badToolJSON)
+        XCTAssertEqual(badEv.toolCalls.count, 2)
+        XCTAssertNotNil(badEv.toolCalls[0].decodeError)
+        XCTAssertNotNil(badEv.toolCalls[1].decodeError)
+
+        // Parse server event with audio, transcripts, and tool call.
+        let pcmSample = Data([0x01, 0x02, 0x03, 0x04])
+        let serverJSON = """
+        {
+          "setupComplete": {},
+          "serverContent": {
+            "inputTranscription": {"text": "click reply"},
+            "outputTranscription": {"text": "Done."},
+            "interrupted": false,
+            "turnComplete": true,
+            "modelTurn": {
+              "parts": [
+                {"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "\(pcmSample.base64EncodedString())"}}
+              ]
+            }
+          },
+          "toolCall": {
+            "functionCalls": [
+              {"id": "c1", "name": "desktop", "args": {"steps": [{"action": "click", "label": "Reply", "x": 250, "y": 400}]}}
+            ]
+          }
+        }
+        """
+        let ev = try GeminiLiveProtocol.parseServerEvent(from: Data(serverJSON.utf8))
+        XCTAssertTrue(ev.ready)
+        XCTAssertEqual(ev.inputTranscript, "click reply")
+        XCTAssertEqual(ev.outputTranscript, "Done.")
+        XCTAssertTrue(ev.turnComplete)
+        XCTAssertEqual(ev.audioChunks24k, [pcmSample])
+        XCTAssertEqual(ev.toolCalls.count, 1)
+        XCTAssertEqual(ev.toolCalls[0].id, "c1")
+        XCTAssertEqual(ev.toolCalls[0].steps.first?.label, "Reply")
+        XCTAssertEqual(ev.toolCalls[0].steps.first?.x, 250)
+
+        // Frame digest changes when pixels or frame bounds change.
+        let d1 = GeminiLiveProtocol.frameDigest(Data(repeating: 0xAA, count: 64), frame: frame)
+        let d2 = GeminiLiveProtocol.frameDigest(Data(repeating: 0xAA, count: 64), frame: frame)
+        let d3 = GeminiLiveProtocol.frameDigest(Data(repeating: 0xBB, count: 64), frame: frame)
+        XCTAssertEqual(d1, d2)
+        XCTAssertNotEqual(d1, d3)
+    }
 }

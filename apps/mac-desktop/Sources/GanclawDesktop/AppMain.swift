@@ -10,9 +10,11 @@ struct LaunchOptions {
     var insecureNoAuth: Bool = false
     var allowSensitive: Bool = false
     var showMenuBar: Bool = true
+    var enableHotkey: Bool = true
     var checkPermissionsOnly: Bool = false
     var runnerURL: URL = RunnerConfig.defaultEndpoint
     var runnerModel: String = RunnerConfig.defaultModel
+    var liveModel: String = GeminiLiveProtocol.defaultModel
     var runnerAPIKey: String?
     var runnerConfigured: Bool = false
 
@@ -37,6 +39,9 @@ struct LaunchOptions {
         }
         if let rm = env["GANCLAW_RUNNER_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines), !rm.isEmpty {
             opts.runnerModel = rm
+        }
+        if let lm = env["GANCLAW_LIVE_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines), !lm.isEmpty {
+            opts.liveModel = lm
         }
         if let kf = env["GANCLAW_RUNNER_KEY_FILE"], !kf.isEmpty {
             runnerKeyFilePath = kf
@@ -77,6 +82,16 @@ struct LaunchOptions {
                 }
                 opts.runnerModel = m
                 i += 1
+            case "--live-model":
+                guard i + 1 < args.count else {
+                    throw DesktopError.badRequest("--live-model requires a model name")
+                }
+                let m = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !m.isEmpty else {
+                    throw DesktopError.badRequest("--live-model must not be empty")
+                }
+                opts.liveModel = m
+                i += 1
             case "--runner-key-file":
                 guard i + 1 < args.count else {
                     throw DesktopError.badRequest("--runner-key-file requires a path")
@@ -90,6 +105,8 @@ struct LaunchOptions {
                 opts.allowSensitive = true
             case "--no-menu-bar":
                 opts.showMenuBar = false
+            case "--no-hotkey":
+                opts.enableHotkey = false
             case "--check-permissions":
                 opts.checkPermissionsOnly = true
             default:
@@ -158,6 +175,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let pauseFlag = PauseFlag()
     private var controller: DesktopController!
     private var server: LoopbackHTTPServer!
+    private var quickBar: QuickBarController?
+    private var hotkey: GlobalHotkey?
+    private var isLiveActive: Bool = false
     private var statusItem: NSStatusItem?
     private var statusLineItem: NSMenuItem?
     private var pauseItem: NSMenuItem?
@@ -172,6 +192,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         controller = DesktopController(pauseFlag: pauseFlag, allowSensitive: options.allowSensitive) { [weak self] paused in
             Task { @MainActor in
+                if paused {
+                    self?.quickBar?.stopAllForPauseOrShutdown()
+                }
                 self?.updateIcon(paused: paused)
             }
         }
@@ -196,11 +219,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         if options.showMenuBar {
+            // Only pass the API key to Gemini Live when the configured endpoint is Google's host
+            // (or default), so a non-Google key (e.g. OpenAI/OpenRouter) isn't sent to Google.
+            let host = options.runnerURL.host?.lowercased() ?? ""
+            let isGoogleEndpoint = host == "googleapis.com" || host.hasSuffix(".googleapis.com")
+            let liveKey = isGoogleEndpoint ? options.runnerAPIKey : nil
+            let bar = QuickBarController(
+                controller: controller,
+                taskRunner: runner,
+                pauseFlag: pauseFlag,
+                geminiAPIKey: liveKey,
+                liveModel: options.liveModel
+            ) { [weak self] live in
+                guard let self else { return }
+                self.isLiveActive = live
+                self.updateIcon(paused: self.pauseFlag.isPaused())
+            }
+            self.quickBar = bar
+            if options.enableHotkey {
+                let hk = GlobalHotkey()
+                hk.registerOptionSpace { [weak self] in
+                    self?.quickBar?.toggle()
+                }
+                self.hotkey = hk
+            }
             setupMenuBar()
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        hotkey?.unregister()
+        quickBar?.stopAllForPauseOrShutdown()
         server?.stop()
         controller?.shutdown()
     }
@@ -217,6 +266,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         header.isEnabled = false
         menu.addItem(header)
         statusLineItem = header
+
+        let openBar = NSMenuItem(title: "Show Command Bar (⌥Space)", action: #selector(toggleCommandBar), keyEquivalent: "")
+        openBar.target = self
+        menu.addItem(openBar)
 
         let pause = NSMenuItem(title: "Pause Desktop Control", action: #selector(togglePause), keyEquivalent: "p")
         pause.target = self
@@ -251,10 +304,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateIcon(paused: Bool) {
         guard let button = statusItem?.button else { return }
-        let symbolName = paused ? "pause.circle" : "desktopcomputer"
-        let desc = paused ? "Ganclaw Desktop (Paused)" : "Ganclaw Desktop (Active)"
+        let symbolName: String
+        let desc: String
+        if paused {
+            symbolName = "pause.circle"
+            desc = "Ganclaw Desktop (Paused)"
+        } else if isLiveActive {
+            symbolName = "waveform.circle.fill"
+            desc = "Ganclaw Desktop (Live)"
+        } else {
+            symbolName = "desktopcomputer"
+            desc = "Ganclaw Desktop (Active)"
+        }
         button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: desc)
-        button.image?.isTemplate = true
+        button.image?.isTemplate = !isLiveActive
     }
 
     private func refreshMenuState(paused: Bool) {
@@ -267,6 +330,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         axItem?.title = axOK ? "Accessibility: Granted" : "Accessibility: Missing (Open Settings…)"
         srItem?.title = srOK ? "Screen Recording: Granted" : "Screen Recording: Missing (Open Settings…)"
         updateIcon(paused: paused)
+    }
+
+    @objc private func toggleCommandBar() {
+        quickBar?.toggle()
     }
 
     @objc private func togglePause() {

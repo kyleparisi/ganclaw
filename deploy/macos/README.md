@@ -171,3 +171,25 @@ set `GANCLAW_RUNNER_URL` and `GANCLAW_RUNNER_MODEL` when running `setup-mac.sh`
 loopback URLs work without `runner.key`). Keep `tool_timeout_sec = 180` on the
 `[[mcp_servers]]` entry so multi-step tasks have headroom beyond the default 60s
 tool timeout.
+
+### Floating command bar, local voice & Gemini Live
+
+Press **`⌥Space`** anywhere on the Mac (or click **Show Command Bar** in the
+Ganclaw Desktop menu bar icon) to open the floating command bar directly on the
+Mac with zero server round-trip:
+
+- **Tier 0 (instant, ~15–110 ms, $0, offline):** typed or spoken commands like
+  `scroll down`, `a little more`, `open Chrome`, `go back`, `new tab`,
+  `press cmd+l`, `type ...`, and `click <label>` (resolved via Apple Vision
+  on-device Neural Engine OCR) execute locally without calling any LLM.
+- **Mic button (on-device Apple Speech):** requires Apple's on-device speech
+  recognition model (never silently falls back to cloud dictation) and
+  immediately runs Tier 0 (or falls back to `desktop_task`).
+- **Live button (Gemini Live voice + 1 fps screen sharing):** opens a direct
+  WebSocket from the Mac to Google's Gemini Live API (default `gemini-4-live`,
+  override with `GANCLAW_LIVE_MODEL`), streaming 16 kHz mic audio and
+  changed-only window screenshots while executing `desktop` tool calls locally
+  with voice replies and barge-in interruption. Closing the bar (`Esc`/`✕`) or
+  clicking **Pause** immediately stops mic and screen streaming; when a
+  sensitive app (password manager) is visible, screen frames and input are
+  blocked (mic audio stays live until you click **Stop** or **Pause**).

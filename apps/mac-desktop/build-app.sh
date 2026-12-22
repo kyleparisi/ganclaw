@@ -46,6 +46,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <key>LSUIElement</key><true/>
   <key>NSAccessibilityUsageDescription</key><string>Ganclaw Desktop reads UI accessibility trees and sends clicks/keystrokes when requested by your agents.</string>
   <key>NSScreenCaptureUsageDescription</key><string>Ganclaw Desktop captures window or screen snapshots when requested by your agents.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Ganclaw Desktop captures microphone audio when you use local voice commands or Gemini Live mode in the command bar.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>Ganclaw Desktop uses on-device Apple Speech recognition for instant local voice commands.</string>
 </dict>
 </plist>
 EOF

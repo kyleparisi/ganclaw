@@ -111,6 +111,7 @@ actor DesktopController {
     private var snapshots: [StoredSnapshot] = []
     private let maxStoredSnapshots = 4
     private var actInFlight: Bool = false
+    private var lastScrollDirection: ScrollDirection?
     private let onPauseChanged: (@Sendable (Bool) -> Void)?
 
     private static let maxStepsPerAct = 32
@@ -1238,6 +1239,321 @@ actor DesktopController {
             throw DesktopError.internalError("failed to create scroll event")
         }
         ev.post(tap: .cghidEventTap)
+    }
+
+    // MARK: - Tier 0 Fast Local Execution & Vision OCR
+
+    /// Attempts to execute a simple voice/typed command locally in ~15–100 ms using
+    /// deterministic command routing and Apple Vision ANE OCR (zero LLM calls).
+    /// Returns nil when the command is open-ended or an OCR label is ambiguous/not found.
+    func tryFastLocalCommand(
+        _ rawInput: String,
+        targetApp: String? = nil,
+        lockToTargetApp: Bool = false
+    ) async throws -> (summary: String, detail: String, tier: String)? {
+        try requireNotPaused()
+        guard let parsed = FastCommandRouter.parse(rawInput, lastScroll: lastScrollDirection) else {
+            lastScrollDirection = nil
+            return nil
+        }
+
+        switch parsed.command {
+        case .steps(let steps, let summary):
+            if lockToTargetApp, let locked = targetApp {
+                try await requireFrontmostMatchesLockedApp(locked)
+            }
+            let res = try await act(ActRequestDTO(steps: steps))
+            lastScrollDirection = parsed.scrollDirection
+            let detail = res.results.map { "\($0.action): \($0.detail)" }.joined(separator: "; ")
+            return (summary, detail, "local-tier0")
+
+        case .openApp(let name, let summary):
+            lastScrollDirection = nil
+            // Only claim "open <name>" locally if it matches an exact running or installed app;
+            // otherwise return nil so phrases like "open a new tab" or "open example.com" fall through to the LLM.
+            guard let resolved = await resolveExactApp(name) else {
+                return nil
+            }
+            try checkSensitiveApp(name: resolved.name, bundleID: resolved.bundleID)
+            if lockToTargetApp, let locked = targetApp {
+                let matchesName = TaskRunnerCore.appMatchesTarget(candidate: resolved.name, target: locked)
+                let matchesBundle = resolved.bundleID.map {
+                    TaskRunnerCore.appMatchesTarget(candidate: $0, target: locked)
+                } ?? false
+                if !matchesName && !matchesBundle {
+                    throw DesktopError.forbidden("refusing to open '\(resolved.name)' while scoped to app '\(locked)'")
+                }
+            }
+            let detail = try await activateOrLaunchResolvedApp(resolved)
+            return (summary, detail, "local-tier0")
+
+        case .clickText(let query, let clickAction, let summary):
+            lastScrollDirection = nil
+            if lockToTargetApp, let locked = targetApp {
+                try await requireFrontmostMatchesLockedApp(locked)
+            }
+            let match: OCRMatcher.MatchResult?
+            do {
+                match = try await findTextLabelPoint(query: query, app: targetApp)
+            } catch let err as DesktopError where err.statusCode == 404 {
+                // Window not found: fall through to LLM rather than failing the task.
+                return nil
+            }
+            guard let match else {
+                return nil
+            }
+            let res = try await act(ActRequestDTO(steps: [
+                ActionStepDTO(action: clickAction, x: match.point.x, y: match.point.y),
+            ]))
+            let detail = res.results.map { "\($0.action): \($0.detail)" }.joined(separator: "; ")
+            return (summary, "\(detail) [ocr=\"\(match.matchedText)\"]", "vision-ocr")
+        }
+    }
+
+    private func requireFrontmostMatchesLockedApp(_ lockedApp: String) async throws {
+        let front = await MainActor.run { () -> (String, String?)? in
+            guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+            let name = app.localizedName ?? app.bundleIdentifier ?? ""
+            return (name, app.bundleIdentifier)
+        }
+        guard let front else {
+            throw DesktopError.forbidden("refusing input while no frontmost app matches scoped app '\(lockedApp)'")
+        }
+        let matchesName = TaskRunnerCore.appMatchesTarget(candidate: front.0, target: lockedApp)
+        let matchesBundle = front.1.map {
+            TaskRunnerCore.appMatchesTarget(candidate: $0, target: lockedApp)
+        } ?? false
+        if !matchesName && !matchesBundle {
+            throw DesktopError.forbidden("refusing input while frontmost app '\(front.0)' does not match scoped app '\(lockedApp)'")
+        }
+    }
+
+    private struct ResolvedApp {
+        let name: String
+        let bundleID: String?
+        let runningPID: Int32?
+        let appURL: URL?
+    }
+
+    /// Resolves an app by exact localized name, exact bundle ID, or exact `.app` bundle
+    /// in standard macOS Applications folders (never fuzzy substring matching).
+    private func resolveExactApp(_ appName: String) async -> ResolvedApp? {
+        let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let bare = trimmed.lowercased().hasSuffix(".app") ? String(trimmed.dropLast(4)) : trimmed
+        let lower = bare.lowercased()
+
+        return await MainActor.run { () -> ResolvedApp? in
+            let running = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+            if let exact = running.first(where: {
+                $0.localizedName?.lowercased() == lower || $0.bundleIdentifier?.lowercased() == lower
+            }) {
+                return ResolvedApp(
+                    name: exact.localizedName ?? exact.bundleIdentifier ?? bare,
+                    bundleID: exact.bundleIdentifier,
+                    runningPID: exact.processIdentifier,
+                    appURL: exact.bundleURL
+                )
+            }
+
+            if let byBundle = NSWorkspace.shared.urlForApplication(withBundleIdentifier: trimmed) {
+                let b = Bundle(url: byBundle)
+                let name = (b?.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? bare
+                return ResolvedApp(name: name, bundleID: b?.bundleIdentifier, runningPID: nil, appURL: byBundle)
+            }
+
+            let fm = FileManager.default
+            let homeApps = fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
+            let searchDirs = ["/Applications", "/System/Applications", "/System/Applications/Utilities", homeApps]
+            for dir in searchDirs {
+                let exactURL = URL(fileURLWithPath: dir).appendingPathComponent("\(bare).app")
+                if fm.fileExists(atPath: exactURL.path) {
+                    let b = Bundle(url: exactURL)
+                    let name = (b?.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? bare
+                    return ResolvedApp(name: name, bundleID: b?.bundleIdentifier, runningPID: nil, appURL: exactURL)
+                }
+                if let entries = try? fm.contentsOfDirectory(atPath: dir),
+                   let match = entries.first(where: { $0.lowercased() == "\(lower).app" }) {
+                    let matchURL = URL(fileURLWithPath: dir).appendingPathComponent(match)
+                    let b = Bundle(url: matchURL)
+                    let name = (b?.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? bare
+                    return ResolvedApp(name: name, bundleID: b?.bundleIdentifier, runningPID: nil, appURL: matchURL)
+                }
+            }
+            return nil
+        }
+    }
+
+    private func activateOrLaunchResolvedApp(_ resolved: ResolvedApp) async throws -> String {
+        try requireNotPaused()
+        try checkSensitiveApp(name: resolved.name, bundleID: resolved.bundleID)
+
+        if let pid = resolved.runningPID {
+            let alreadyFront = await MainActor.run {
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+            }
+            if alreadyFront {
+                return "already active \(resolved.name) (pid=\(pid))"
+            }
+            let ok = await MainActor.run { () -> Bool in
+                guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
+                return app.activate(options: [.activateAllWindows])
+            }
+            guard ok else {
+                throw DesktopError.internalError("failed to activate \(resolved.name)")
+            }
+            try await sleepCheckingPause(ms: 25)
+            return "activated \(resolved.name) (pid=\(pid))"
+        }
+
+        guard let url = resolved.appURL else {
+            throw DesktopError.notFound("application '\(resolved.name)' not found")
+        }
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        _ = try await NSWorkspace.shared.openApplication(at: url, configuration: cfg)
+        try await sleepCheckingPause(ms: 120)
+        return "launched \(resolved.name)"
+    }
+
+    /// Activates an already-running app or launches an installed macOS app by exact name/bundle ID.
+    func openOrActivateApp(_ appName: String) async throws -> String {
+        try requireNotPaused()
+        let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw DesktopError.badRequest("app name must not be empty")
+        }
+        try checkSensitiveApp(name: trimmed, bundleID: trimmed)
+        guard let resolved = await resolveExactApp(trimmed) else {
+            throw DesktopError.notFound("application '\(trimmed)' not found")
+        }
+        return try await activateOrLaunchResolvedApp(resolved)
+    }
+
+    /// Runs Apple Vision ANE OCR on the active/target window and returns the logical
+    /// screen point for an unambiguous exact text match, verifying the target window is
+    /// actually topmost at that point and enforcing all guardrails.
+    func findTextLabelPoint(query: String, app: String? = nil) async throws -> OCRMatcher.MatchResult? {
+        try requireNotPaused()
+        guard CGPreflightScreenCaptureAccess() else {
+            return nil
+        }
+        guard let captured = try await captureCGImage(scope: "window", app: app, maxWidth: 1440) else {
+            return nil
+        }
+        try requireNotPaused()
+        let img = captured.image
+        let frame = captured.frame
+        let targetPID = captured.pid
+        let observations: [OCRObservation] = try await Task.detached(priority: .userInitiated) {
+            try VisionOCR.recognizeText(in: img)
+        }.value
+        try requireNotPaused()
+        guard let match = OCRMatcher.match(query: query, in: observations, captureFrame: frame) else {
+            return nil
+        }
+        let pt = CGPoint(x: match.point.x, y: match.point.y)
+        try await checkPointNotSensitiveWindow(pt)
+
+        // Confirm the target app's window is actually topmost at the matched point
+        // (guards against SCContentFilter(desktopIndependentWindow:) reading behind an occluding window).
+        let onScreen = await cgOnScreenWindows()
+        for w in onScreen {
+            let rect = CGRect(x: w.frame.x, y: w.frame.y, width: w.frame.width, height: w.frame.height)
+            if rect.contains(pt) {
+                if w.pid != targetPID {
+                    return nil
+                }
+                break
+            }
+        }
+        return match
+    }
+
+    /// Captures a CGImage + logical capture frame + owning PID using the warm SCStream buffer fast path
+    /// (falling back to SCScreenshotManager) for Vision OCR without JPEG encode overhead.
+    private func captureCGImage(scope: String, app: String?, maxWidth: Int) async throws -> (image: CGImage, frame: RectDTO, pid: Int32)? {
+        let displays = activeDisplays()
+        guard !displays.isEmpty else { return nil }
+        let cgWindows = await cgOnScreenWindows()
+
+        if scope == "window" {
+            let target = try await resolveTargetApp(appQuery: app, pid: nil)
+            try checkSensitiveApp(name: target.name, bundleID: target.bundleID)
+            let matchingIndices = cgWindows.indices.filter { idx in
+                let w = cgWindows[idx]
+                return w.layer == 0 && w.pid == target.pid && w.frame.width >= 50 && w.frame.height >= 50
+            }
+            if let winIdx = matchingIndices.first(where: { !(cgWindows[$0].title?.isEmpty ?? true) }) ?? matchingIndices.first {
+                let targetWin = cgWindows[winIdx]
+                try checkSensitiveApp(name: targetWin.owner, bundleID: targetWin.bundleID)
+                let windowsAbove = cgWindows[0..<winIdx].map(\.frame)
+                if let disp = displays.first(where: { d in
+                    Guardrails.canFastCropWindow(
+                        targetFrame: targetWin.frame,
+                        targetLayer: targetWin.layer,
+                        windowsAbove: windowsAbove,
+                        display: RectDTO(x: d.x, y: d.y, width: d.width, height: d.height)
+                    )
+                }) {
+                    let dispRect = RectDTO(x: disp.x, y: disp.y, width: disp.width, height: disp.height)
+                    if let clamped = Guardrails.clampRegionToDisplay(region: targetWin.frame, display: dispRect),
+                       let grabbed = await frameBuffer.grabFrame(displayID: disp.id, displayFrame: dispRect, maxAge: 0.5) {
+                        try requireNotPaused()
+                        let postWindows = await cgOnScreenWindows()
+                        if let postIdx = postWindows.firstIndex(where: { $0.id == targetWin.id }) {
+                            let postWin = postWindows[postIdx]
+                            try checkSensitiveApp(name: postWin.owner, bundleID: postWin.bundleID)
+                            let moved = abs(postWin.frame.x - targetWin.frame.x) > 1.0
+                                || abs(postWin.frame.y - targetWin.frame.y) > 1.0
+                                || abs(postWin.frame.width - targetWin.frame.width) > 1.0
+                                || abs(postWin.frame.height - targetWin.frame.height) > 1.0
+                            let postAbove = postWindows[0..<postIdx].map(\.frame)
+                            if !moved && Guardrails.canFastCropWindow(
+                                targetFrame: postWin.frame,
+                                targetLayer: postWin.layer,
+                                windowsAbove: postAbove,
+                                display: dispRect
+                            ) {
+                                let img = grabbed.image
+                                let sx = Double(img.width) / max(dispRect.width, 1)
+                                let sy = Double(img.height) / max(dispRect.height, 1)
+                                let cx = max(0, min(img.width - 1, Int((clamped.local.x * sx).rounded())))
+                                let cy = max(0, min(img.height - 1, Int((clamped.local.y * sy).rounded())))
+                                let cw = max(1, min(img.width - cx, Int((clamped.local.width * sx).rounded())))
+                                let ch = max(1, min(img.height - cy, Int((clamped.local.height * sy).rounded())))
+                                if let cropped = img.cropping(to: CGRect(x: cx, y: cy, width: cw, height: ch)) {
+                                    return (cropped, clamped.global, targetWin.pid)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback to ScreenCaptureKit one-shot capture.
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let win = try await selectSCWindow(content: content, appQuery: app, windowID: nil)
+        try checkSensitiveApp(name: win.owningApplication?.applicationName, bundleID: win.owningApplication?.bundleIdentifier)
+        let frame = RectDTO(
+            x: Double(win.frame.origin.x),
+            y: Double(win.frame.origin.y),
+            width: Double(win.frame.size.width),
+            height: Double(win.frame.size.height)
+        )
+        let dims = Guardrails.computeCaptureDimensions(frameWidth: frame.width, frameHeight: frame.height, maxWidth: maxWidth)
+        let cfg = SCStreamConfiguration()
+        cfg.width = dims.width
+        cfg.height = dims.height
+        cfg.scalesToFit = true
+        cfg.showsCursor = false
+        cfg.ignoreShadowsSingleWindow = true
+        let img = try await SCScreenshotManager.captureImage(
+            contentFilter: SCContentFilter(desktopIndependentWindow: win),
+            configuration: cfg
+        )
+        return (img, frame, win.owningApplication?.processID ?? 0)
     }
 
     // MARK: - Fast Warm-Buffer Screenshot

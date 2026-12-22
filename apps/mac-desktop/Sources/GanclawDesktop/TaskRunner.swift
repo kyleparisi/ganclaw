@@ -60,9 +60,36 @@ actor TaskRunner {
         let totalStart = Date()
         let deadline = totalStart.addingTimeInterval(Double(timeoutMS) / 1000.0)
 
-        // Activate requested app upfront so the first snapshot targets the right window.
+        // Activate requested app upfront so the first snapshot/OCR targets the right window.
         if let appName = targetApp {
             _ = try await controller.act(ActRequestDTO(steps: [ActionStepDTO(action: "activate", app: appName)]))
+        }
+
+        // Tier 0 fast path (~15-110 ms, 0 LLM calls): deterministic local commands & Apple Vision ANE OCR clicker.
+        if let fast = try await controller.tryFastLocalCommand(
+            goal,
+            targetApp: targetApp,
+            lockToTargetApp: targetApp != nil
+        ) {
+            let totalMS = elapsedMS(since: totalStart)
+            return TaskResponseDTO(
+                done: true,
+                summary: fast.summary,
+                iterations: 1,
+                totalMS: totalMS,
+                model: fast.tier,
+                steps: [
+                    TaskStepLogDTO(
+                        iteration: 1,
+                        captureMS: 0,
+                        llmMS: 0,
+                        actMS: totalMS,
+                        usedVision: fast.tier == "vision-ocr",
+                        actions: [fast.detail],
+                        note: fast.summary
+                    ),
+                ]
+            )
         }
 
         var logs: [TaskStepLogDTO] = []
