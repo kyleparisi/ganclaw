@@ -13,6 +13,7 @@ enum DesktopError: LocalizedError {
     case notFound(String)
     case conflict(String)
     case internalError(String)
+    case notImplemented(String)
 
     var statusCode: Int {
         switch self {
@@ -21,6 +22,7 @@ enum DesktopError: LocalizedError {
         case .notFound: return 404
         case .conflict: return 409
         case .internalError: return 500
+        case .notImplemented: return 501
         }
     }
 
@@ -31,6 +33,7 @@ enum DesktopError: LocalizedError {
         case .notFound: return "Not Found"
         case .conflict: return "Conflict"
         case .internalError: return "Internal Server Error"
+        case .notImplemented: return "Not Implemented"
         }
     }
 
@@ -40,7 +43,8 @@ enum DesktopError: LocalizedError {
              .forbidden(let msg),
              .notFound(let msg),
              .conflict(let msg),
-             .internalError(let msg):
+             .internalError(let msg),
+             .notImplemented(let msg):
             return msg
         }
     }
@@ -53,6 +57,7 @@ enum DesktopError: LocalizedError {
         case .notFound: return .notFound(msg)
         case .conflict: return .conflict(msg)
         case .internalError: return .internalError(msg)
+        case .notImplemented: return .notImplemented(msg)
         }
     }
 }
@@ -101,6 +106,7 @@ struct StoredSnapshot: @unchecked Sendable {
 actor DesktopController {
     private let pauseFlag: PauseFlag
     private let allowSensitive: Bool
+    private let frameBuffer: WarmFrameBuffer
     private var snapshotCounter: Int = 0
     private var snapshots: [StoredSnapshot] = []
     private let maxStoredSnapshots = 4
@@ -123,6 +129,7 @@ actor DesktopController {
     ) {
         self.pauseFlag = pauseFlag
         self.allowSensitive = allowSensitive
+        self.frameBuffer = WarmFrameBuffer(isPaused: { pauseFlag.isPaused() })
         self.onPauseChanged = onPauseChanged
     }
 
@@ -132,8 +139,15 @@ actor DesktopController {
 
     nonisolated func togglePaused() -> Bool {
         let next = pauseFlag.toggle()
+        if next {
+            frameBuffer.stop()
+        }
         onPauseChanged?(next)
         return next
+    }
+
+    nonisolated func shutdown() {
+        frameBuffer.stop()
     }
 
     nonisolated func health() -> HealthResponseDTO {
@@ -199,9 +213,12 @@ actor DesktopController {
         let maxElements = min(max(req.maxElements ?? 200, 1), 500)
         let query = req.query?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let focusedElem = axFocusedElement(appElement: appElem)
+        let viewport: RectDTO? = windowFrame.map {
+            RectDTO(x: $0.x - 4, y: $0.y - 4, width: $0.width + 8, height: $0.height + 8)
+        }
 
         var visited = 0
-        let maxVisited = 4000
+        let maxVisited = 2500
         var truncated = false
         var consecutiveAXFailures = 0
         let maxConsecutiveAXFailures = 5
@@ -221,75 +238,85 @@ actor DesktopController {
             }
             visited += 1
 
-            let (role, roleErr) = axStringWithStatus(el, kAXRoleAttribute)
-            if roleErr == .cannotComplete {
+            let wantChildren = depth < maxDepth
+            let batch = axReadBatch(el, includeChildren: wantChildren)
+            if batch.failed {
                 consecutiveAXFailures += 1
                 return
             }
             consecutiveAXFailures = 0
 
-            let roleStr = role ?? ""
-            let subrole = axString(el, kAXSubroleAttribute)
-            let title = axString(el, kAXTitleAttribute)
-            let desc = axString(el, kAXDescriptionAttribute)
-            let isSecure = Guardrails.isSecureField(role: roleStr, subrole: subrole)
-            let rawVal = isSecure ? "(redacted)" : axValueSummary(el)
-            let enabled = axBool(el, kAXEnabledAttribute) ?? true
+            let roleStr = batch.role ?? ""
+            let subrole = batch.subrole
+            let title = batch.title
+            let desc = batch.description
+            let isSecure = roleStr.isEmpty || Guardrails.isSecureField(role: roleStr, subrole: subrole)
+            let rawVal = isSecure ? (batch.value == nil ? nil : "(redacted)") : batch.value
+            let enabled = batch.enabled
             let focused: Bool = {
                 if let f = focusedElem, CFEqual(f, el) { return true }
-                return axBool(el, kAXFocusedAttribute) ?? false
+                return batch.focused
             }()
-            let frame = axFrame(el)
-            let actions = axActions(el)
+            let frame = batch.frame
 
-            let include = shouldIncludeElement(
-                role: roleStr,
-                title: title,
-                description: desc,
-                value: rawVal,
-                actions: actions,
-                focused: focused,
-                frame: frame
-            )
-            if include {
-                let matchesQuery: Bool
-                if let q = query, !q.isEmpty {
-                    let hay = [roleStr, subrole ?? "", title ?? "", desc ?? "", rawVal ?? ""]
-                        .joined(separator: " ")
-                        .lowercased()
-                    matchesQuery = hay.contains(q)
-                } else {
-                    matchesQuery = true
+            // Viewport culling: skip off-screen scrolled elements (e.g. off-screen chat history
+            // or virtualized list rows) so we don't waste IPCs or exhaust maxElements off-screen.
+            let isOffscreen: Bool = {
+                guard depth > 0, let vp = viewport, let f = frame else { return false }
+                return !Guardrails.rectsIntersect(f, vp)
+            }()
+            if isOffscreen && !focused {
+                if !Self.alwaysDescendRoles.contains(roleStr) {
+                    return
                 }
-                if matchesQuery {
-                    let ref = "@e\(elements.count + 1)"
-                    let dto = SnapshotElementDTO(
-                        ref: ref,
-                        role: roleStr.isEmpty ? "AXUnknown" : roleStr,
-                        subrole: subrole,
-                        title: title,
-                        description: desc,
-                        value: rawVal,
-                        enabled: enabled,
-                        focused: focused,
-                        frame: frame,
-                        actions: actions.isEmpty ? nil : actions
-                    )
-                    elements.append(dto)
-                    lines.append(TreeFormatter.formatLine(depth: depth, element: dto))
-                    refMap[ref] = StoredRef(
-                        element: el,
-                        frame: frame,
-                        pid: target.pid,
-                        role: roleStr,
-                        subrole: subrole
-                    )
+            } else {
+                let include = shouldIncludeElement(
+                    role: roleStr,
+                    title: title,
+                    description: desc,
+                    value: rawVal,
+                    focused: focused,
+                    frame: frame
+                )
+                if include {
+                    let matchesQuery: Bool
+                    if let q = query, !q.isEmpty {
+                        let hay = [roleStr, subrole ?? "", title ?? "", desc ?? "", rawVal ?? ""]
+                            .joined(separator: " ")
+                            .lowercased()
+                        matchesQuery = hay.contains(q)
+                    } else {
+                        matchesQuery = true
+                    }
+                    if matchesQuery {
+                        let ref = "@e\(elements.count + 1)"
+                        let dto = SnapshotElementDTO(
+                            ref: ref,
+                            role: roleStr.isEmpty ? "AXUnknown" : roleStr,
+                            subrole: subrole,
+                            title: title,
+                            description: desc,
+                            value: rawVal,
+                            enabled: enabled,
+                            focused: focused,
+                            frame: frame,
+                            actions: nil
+                        )
+                        elements.append(dto)
+                        lines.append(TreeFormatter.formatLine(depth: depth, element: dto))
+                        refMap[ref] = StoredRef(
+                            element: el,
+                            frame: frame,
+                            pid: target.pid,
+                            role: roleStr,
+                            subrole: subrole
+                        )
+                    }
                 }
             }
 
-            guard depth < maxDepth else { return }
-            let children = axChildren(el)
-            for child in children {
+            guard wantChildren else { return }
+            for child in batch.children {
                 if pauseFlag.isPaused() {
                     abortedByPause = true
                     break
@@ -336,11 +363,18 @@ actor DesktopController {
             )
         }
 
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let scope = (req.scope?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.isEmpty ? nil : $0 } ?? "window"
         let maxWidth = min(max(req.maxWidth ?? 1440, 0), 4096)
         let rawQuality = req.quality ?? 0.72
         let quality = rawQuality.isFinite ? min(max(rawQuality, 0.1), 1.0) : 0.72
+
+        // Fast path: grab from the warm SCStream frame buffer (~10-25ms) without a
+        // cold SCShareableContent enumeration (~250-400ms), preserving all guardrails.
+        if let fast = try await fastScreenshot(scope: scope, req: req, maxWidth: maxWidth, quality: quality) {
+            return fast
+        }
+
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
 
         let filter: SCContentFilter
         let captureFrame: RectDTO
@@ -569,7 +603,13 @@ actor DesktopController {
             }
             let target = try await resolveTargetApp(appQuery: appName, pid: nil)
             try checkSensitiveApp(name: target.name, bundleID: target.bundleID)
-            try consumeTimeBudget(80, remaining: &remainingBudgetMS)
+            let alreadyFront = await MainActor.run {
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid
+            }
+            if alreadyFront {
+                return "already active \(target.name) (pid=\(target.pid))"
+            }
+            try consumeTimeBudget(25, remaining: &remainingBudgetMS)
             let ok = await MainActor.run { () -> Bool in
                 guard let running = NSRunningApplication(processIdentifier: target.pid) else { return false }
                 return running.activate(options: [.activateAllWindows])
@@ -577,7 +617,7 @@ actor DesktopController {
             guard ok else {
                 throw DesktopError.internalError("failed to activate \(target.name)")
             }
-            try await sleepCheckingPause(ms: 80)
+            try await sleepCheckingPause(ms: 25)
             return "activated \(target.name) (pid=\(target.pid))"
 
         case "click", "double_click", "right_click":
@@ -598,7 +638,7 @@ actor DesktopController {
                 rawCount = step.count ?? 1
             }
             let count = min(max(rawCount, 1), Self.maxClickCount)
-            try consumeTimeBudget(count * 40, remaining: &remainingBudgetMS)
+            try consumeTimeBudget(count * 22, remaining: &remainingBudgetMS)
             try await postClick(at: pt, button: button, count: count, flags: flags)
             return "\(action) at (\(formatCoord(pt.x)), \(formatCoord(pt.y)))"
 
@@ -666,7 +706,7 @@ actor DesktopController {
                 throw DesktopError.badRequest("unknown key '\(keyName)'")
             }
             let flags = try parseModifiers(step.modifiers)
-            try consumeTimeBudget(15, remaining: &remainingBudgetMS)
+            try consumeTimeBudget(10, remaining: &remainingBudgetMS)
             try await postKey(code: code, flags: flags)
             let modDesc = (step.modifiers?.isEmpty == false) ? step.modifiers!.joined(separator: "+") + "+" : ""
             return "pressed \(modDesc)\(keyName)"
@@ -711,7 +751,7 @@ actor DesktopController {
             }
         }
         let chunks = (utf16Units + 15) / 16
-        return specialKeys * 12 + chunks * 5
+        return specialKeys * 10 + chunks * 4
     }
 
     private func consumeTimeBudget(_ ms: Int, remaining: inout Int) throws {
@@ -1081,14 +1121,14 @@ actor DesktopController {
             }
             down.post(tap: .cghidEventTap)
             do {
-                try await Task.sleep(nanoseconds: 12_000_000)
+                try await Task.sleep(nanoseconds: 8_000_000)
             } catch {
                 up.post(tap: .cghidEventTap)
                 throw error
             }
             up.post(tap: .cghidEventTap)
             if clickIndex < count {
-                try await Task.sleep(nanoseconds: 25_000_000)
+                try await Task.sleep(nanoseconds: 12_000_000)
             }
         }
     }
@@ -1138,7 +1178,7 @@ actor DesktopController {
         }
         down.post(tap: .cghidEventTap)
         do {
-            try await Task.sleep(nanoseconds: 10_000_000)
+            try await Task.sleep(nanoseconds: 8_000_000)
         } catch {
             up.post(tap: .cghidEventTap)
             throw error
@@ -1166,7 +1206,7 @@ actor DesktopController {
                 up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                 down.post(tap: .cghidEventTap)
                 up.post(tap: .cghidEventTap)
-                try await Task.sleep(nanoseconds: 4_000_000)
+                try await Task.sleep(nanoseconds: 3_000_000)
                 idx = end
             }
             buffer.removeAll(keepingCapacity: true)
@@ -1198,6 +1238,278 @@ actor DesktopController {
             throw DesktopError.internalError("failed to create scroll event")
         }
         ev.post(tap: .cghidEventTap)
+    }
+
+    // MARK: - Fast Warm-Buffer Screenshot
+
+    private struct CGWindowEntry {
+        let id: UInt32
+        let pid: Int32
+        let layer: Int
+        let owner: String
+        let bundleID: String?
+        let title: String?
+        let frame: RectDTO
+    }
+
+    private func cgOnScreenWindows() async -> [CGWindowEntry] {
+        let bundleByPID = await MainActor.run { () -> [Int32: String] in
+            var map: [Int32: String] = [:]
+            for a in NSWorkspace.shared.runningApplications {
+                if let bid = a.bundleIdentifier {
+                    map[a.processIdentifier] = bid
+                }
+            }
+            return map
+        }
+        let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var out: [CGWindowEntry] = []
+        out.reserveCapacity(list.count)
+        for info in list {
+            let layer = info[kCGWindowLayer as String] as? Int ?? 0
+            guard layer >= 0 else { continue }
+            guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  rect.width >= 1, rect.height >= 1 else { continue }
+            let wid = info[kCGWindowNumber as String] as? UInt32 ?? 0
+            let pid = info[kCGWindowOwnerPID as String] as? Int32 ?? 0
+            let owner = info[kCGWindowOwnerName as String] as? String ?? ""
+            let title = info[kCGWindowName as String] as? String
+            out.append(CGWindowEntry(
+                id: wid,
+                pid: pid,
+                layer: layer,
+                owner: owner,
+                bundleID: bundleByPID[pid],
+                title: title,
+                frame: RectDTO(
+                    x: Double(rect.origin.x),
+                    y: Double(rect.origin.y),
+                    width: Double(rect.size.width),
+                    height: Double(rect.size.height)
+                )
+            ))
+        }
+        return out
+    }
+
+    private func checkAnyVisibleSensitiveWindowCG(_ windows: [CGWindowEntry]) throws {
+        guard !allowSensitive else { return }
+        for w in windows where w.frame.width >= 40 && w.frame.height >= 40 {
+            if Guardrails.isSensitiveApp(name: w.owner, bundleID: w.bundleID) {
+                throw DesktopError.forbidden(
+                    "refusing full-display capture while sensitive app '\(w.owner.isEmpty ? "unknown" : w.owner)' has an on-screen window"
+                )
+            }
+        }
+    }
+
+    private func fastScreenshot(
+        scope: String,
+        req: ScreenshotRequestDTO,
+        maxWidth: Int,
+        quality: Double
+    ) async throws -> ScreenshotResponseDTO? {
+        let displays = activeDisplays()
+        guard !displays.isEmpty else { return nil }
+        let cgWindows = await cgOnScreenWindows()
+
+        let targetDisplay: DisplayDTO
+        let captureFrame: RectDTO
+        let localCropRect: RectDTO?
+        var capturedApp: String?
+        var capturedTitle: String?
+        var targetWindowID: UInt32?
+        var targetWindowFrame: RectDTO?
+
+        switch scope {
+        case "display":
+            try checkAnyVisibleSensitiveWindowCG(cgWindows)
+            if let did = req.displayID {
+                guard let match = displays.first(where: { $0.id == did }) else {
+                    throw DesktopError.notFound("display \(did) not found")
+                }
+                targetDisplay = match
+            } else {
+                guard let match = displays.first(where: { $0.main }) ?? displays.first else { return nil }
+                targetDisplay = match
+            }
+            captureFrame = RectDTO(x: targetDisplay.x, y: targetDisplay.y, width: targetDisplay.width, height: targetDisplay.height)
+            localCropRect = nil
+
+        case "region":
+            try checkAnyVisibleSensitiveWindowCG(cgWindows)
+            guard let region = req.region,
+                  region.x.isFinite, region.y.isFinite, region.width.isFinite, region.height.isFinite,
+                  region.width >= 1, region.height >= 1 else {
+                throw DesktopError.badRequest("region {x, y, width, height} with finite positive width and height is required when scope is region")
+            }
+            let cx = region.x + region.width / 2
+            let cy = region.y + region.height / 2
+            guard let disp = displays.first(where: {
+                cx >= $0.x && cx <= $0.x + $0.width && cy >= $0.y && cy <= $0.y + $0.height
+            }) ?? displays.first(where: { $0.main }) ?? displays.first else {
+                return nil
+            }
+            let dispRect = RectDTO(x: disp.x, y: disp.y, width: disp.width, height: disp.height)
+            guard let clamped = Guardrails.clampRegionToDisplay(region: region, display: dispRect) else {
+                throw DesktopError.badRequest("region does not intersect active display")
+            }
+            targetDisplay = disp
+            captureFrame = clamped.global
+            localCropRect = clamped.local
+
+        case "window":
+            let winIdx: Int
+            if let wid = req.windowID, wid > 0 {
+                guard let idx = cgWindows.firstIndex(where: { $0.id == wid }) else { return nil }
+                winIdx = idx
+            } else {
+                let target = try await resolveTargetApp(appQuery: req.app, pid: nil)
+                try checkSensitiveApp(name: target.name, bundleID: target.bundleID)
+                let matchingIndices = cgWindows.indices.filter { idx in
+                    let w = cgWindows[idx]
+                    return w.layer == 0 && w.pid == target.pid && w.frame.width >= 50 && w.frame.height >= 50
+                }
+                guard let chosen = matchingIndices.first(where: { !(cgWindows[$0].title?.isEmpty ?? true) })
+                    ?? matchingIndices.first else {
+                    return nil
+                }
+                winIdx = chosen
+            }
+
+            let targetWin = cgWindows[winIdx]
+            try checkSensitiveApp(name: targetWin.owner, bundleID: targetWin.bundleID)
+
+            let windowsAbove = cgWindows[0..<winIdx].map(\.frame)
+            guard let disp = displays.first(where: { d in
+                let dRect = RectDTO(x: d.x, y: d.y, width: d.width, height: d.height)
+                return Guardrails.canFastCropWindow(
+                    targetFrame: targetWin.frame,
+                    targetLayer: targetWin.layer,
+                    windowsAbove: windowsAbove,
+                    display: dRect
+                )
+            }) else {
+                return nil
+            }
+            let dispRect = RectDTO(x: disp.x, y: disp.y, width: disp.width, height: disp.height)
+            guard let clamped = Guardrails.clampRegionToDisplay(region: targetWin.frame, display: dispRect) else {
+                return nil
+            }
+            targetDisplay = disp
+            captureFrame = clamped.global
+            localCropRect = clamped.local
+            capturedApp = targetWin.owner
+            capturedTitle = targetWin.title
+            targetWindowID = targetWin.id
+            targetWindowFrame = targetWin.frame
+
+        default:
+            throw DesktopError.badRequest("invalid screenshot scope '\(scope)': want window, display, or region")
+        }
+
+        try requireNotPaused()
+        let dispRect = RectDTO(x: targetDisplay.x, y: targetDisplay.y, width: targetDisplay.width, height: targetDisplay.height)
+        guard let grabbed = await frameBuffer.grabFrame(displayID: targetDisplay.id, displayFrame: dispRect, maxAge: 0.5) else {
+            return nil
+        }
+        try requireNotPaused()
+
+        // Re-verify sensitive/occlusion/geometry state after grabbing the warm buffer so a window
+        // that appeared or moved during the async wait can never leak into the returned image.
+        let postWindows = await cgOnScreenWindows()
+        try requireNotPaused()
+        if scope == "display" || scope == "region" {
+            try checkAnyVisibleSensitiveWindowCG(postWindows)
+        } else if let wid = targetWindowID, let origFrame = targetWindowFrame {
+            guard let postIdx = postWindows.firstIndex(where: { $0.id == wid }) else {
+                return nil
+            }
+            let postWin = postWindows[postIdx]
+            try checkSensitiveApp(name: postWin.owner, bundleID: postWin.bundleID)
+            let moved = abs(postWin.frame.x - origFrame.x) > 1.0
+                || abs(postWin.frame.y - origFrame.y) > 1.0
+                || abs(postWin.frame.width - origFrame.width) > 1.0
+                || abs(postWin.frame.height - origFrame.height) > 1.0
+            if moved {
+                return nil
+            }
+            let postAbove = postWindows[0..<postIdx].map(\.frame)
+            guard Guardrails.canFastCropWindow(
+                targetFrame: postWin.frame,
+                targetLayer: postWin.layer,
+                windowsAbove: postAbove,
+                display: dispRect
+            ) else {
+                return nil
+            }
+        }
+
+        var working = grabbed.image
+        if let local = localCropRect {
+            let sx = Double(working.width) / max(dispRect.width, 1)
+            let sy = Double(working.height) / max(dispRect.height, 1)
+            let cropX = max(0, min(working.width - 1, Int((local.x * sx).rounded())))
+            let cropY = max(0, min(working.height - 1, Int((local.y * sy).rounded())))
+            let cropW = max(1, min(working.width - cropX, Int((local.width * sx).rounded())))
+            let cropH = max(1, min(working.height - cropY, Int((local.height * sy).rounded())))
+            guard let cropped = working.cropping(to: CGRect(x: cropX, y: cropY, width: cropW, height: cropH)) else {
+                return nil
+            }
+            working = cropped
+        }
+
+        let dims = Guardrails.computeCaptureDimensions(
+            frameWidth: captureFrame.width,
+            frameHeight: captureFrame.height,
+            maxWidth: maxWidth
+        )
+        if working.width != dims.width || working.height != dims.height {
+            if let resized = resizeCGImage(working, width: dims.width, height: dims.height) {
+                working = resized
+            }
+        }
+
+        let jpegData = try encodeJPEG(working, quality: quality)
+        let actualW = working.width
+        let actualH = working.height
+        let scaleX = captureFrame.width / Double(max(actualW, 1))
+        let scaleY = captureFrame.height / Double(max(actualH, 1))
+
+        return ScreenshotResponseDTO(
+            mimeType: "image/jpeg",
+            dataBase64: jpegData.base64EncodedString(),
+            imageWidth: actualW,
+            imageHeight: actualH,
+            captureFrame: captureFrame,
+            coordScaleX: scaleX,
+            coordScaleY: scaleY,
+            app: capturedApp,
+            windowTitle: capturedTitle
+        )
+    }
+
+    private func resizeCGImage(_ img: CGImage, width: Int, height: Int) -> CGImage? {
+        guard width >= 1, height >= 1 else { return nil }
+        if img.width == width && img.height == height { return img }
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .medium
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage()
     }
 
     // MARK: - AX Helpers
@@ -1253,58 +1565,14 @@ actor DesktopController {
         return arr
     }
 
-    private func axChildren(_ el: AXUIElement) -> [AXUIElement] {
+    private func axString(_ el: AXUIElement, _ attr: String) -> String? {
         var ref: CFTypeRef?
-        if AXUIElementCopyAttributeValue(el, kAXVisibleChildrenAttribute as CFString, &ref) == .success,
-           let arr = ref as? [AXUIElement], !arr.isEmpty {
-            return arr
-        }
-        ref = nil
-        if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &ref) == .success,
-           let arr = ref as? [AXUIElement] {
-            return arr
-        }
-        return []
-    }
-
-    private func axStringWithStatus(_ el: AXUIElement, _ attr: String) -> (String?, AXError) {
-        var ref: CFTypeRef?
-        let err = AXUIElementCopyAttributeValue(el, attr as CFString, &ref)
-        guard err == .success, let s = ref as? String else {
-            return (nil, err)
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success,
+              let s = ref as? String else {
+            return nil
         }
         let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (trimmed.isEmpty ? nil : trimmed, .success)
-    }
-
-    private func axString(_ el: AXUIElement, _ attr: String) -> String? {
-        axStringWithStatus(el, attr).0
-    }
-
-    private func axValueSummary(_ el: AXUIElement) -> String? {
-        var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &ref) == .success,
-              let val = ref else {
-            return nil
-        }
-        if let s = val as? String {
-            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
-        }
-        if let n = val as? NSNumber {
-            return n.stringValue
-        }
-        return nil
-    }
-
-    private func axBool(_ el: AXUIElement, _ attr: String) -> Bool? {
-        var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success else {
-            return nil
-        }
-        if let b = ref as? Bool { return b }
-        if let n = ref as? NSNumber { return n.boolValue }
-        return nil
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private func axFrame(_ el: AXUIElement) -> RectDTO? {
@@ -1327,14 +1595,150 @@ actor DesktopController {
         return RectDTO(x: Double(pt.x), y: Double(pt.y), width: Double(sz.width), height: Double(sz.height))
     }
 
-    private func axActions(_ el: AXUIElement) -> [String] {
-        var arrRef: CFArray?
-        guard AXUIElementCopyActionNames(el, &arrRef) == .success,
-              let arr = arrRef as? [String] else {
-            return []
-        }
-        return arr.filter { !$0.hasPrefix("AXShowMenu") || arr.count <= 4 }
+    private static let snapshotAttrsWithChildren: CFArray = [
+        kAXRoleAttribute,
+        kAXSubroleAttribute,
+        kAXTitleAttribute,
+        kAXDescriptionAttribute,
+        kAXValueAttribute,
+        kAXEnabledAttribute,
+        kAXFocusedAttribute,
+        kAXPositionAttribute,
+        kAXSizeAttribute,
+        kAXVisibleChildrenAttribute,
+        kAXChildrenAttribute,
+    ] as CFArray
+
+    private static let snapshotAttrsLeaf: CFArray = [
+        kAXRoleAttribute,
+        kAXSubroleAttribute,
+        kAXTitleAttribute,
+        kAXDescriptionAttribute,
+        kAXValueAttribute,
+        kAXEnabledAttribute,
+        kAXFocusedAttribute,
+        kAXPositionAttribute,
+        kAXSizeAttribute,
+    ] as CFArray
+
+    private struct AXBatchResult {
+        var failed: Bool = false
+        var role: String?
+        var subrole: String?
+        var title: String?
+        var description: String?
+        var value: String?
+        var enabled: Bool = true
+        var focused: Bool = false
+        var frame: RectDTO?
+        var children: [AXUIElement] = []
     }
+
+    /// Reads all snapshot attributes for one AXUIElement in a single Mach IPC call.
+    private func axReadBatch(_ el: AXUIElement, includeChildren: Bool) -> AXBatchResult {
+        var valuesRef: CFArray?
+        let attrs = includeChildren ? Self.snapshotAttrsWithChildren : Self.snapshotAttrsLeaf
+        let err = AXUIElementCopyMultipleAttributeValues(el, attrs, AXCopyMultipleAttributeOptions(rawValue: 0), &valuesRef)
+        if err == .cannotComplete {
+            return AXBatchResult(failed: true)
+        }
+        guard err == .success, let cfArr = valuesRef else {
+            return AXBatchResult(failed: false)
+        }
+        let count = CFArrayGetCount(cfArr)
+        guard count >= 9 else {
+            return AXBatchResult(failed: false)
+        }
+
+        func rawAt(_ idx: Int) -> AnyObject? {
+            guard idx < count, let ptr = CFArrayGetValueAtIndex(cfArr, idx) else { return nil }
+            let obj = Unmanaged<AnyObject>.fromOpaque(ptr).takeUnretainedValue()
+            if CFGetTypeID(obj) == AXValueGetTypeID() {
+                let axVal = obj as! AXValue
+                if AXValueGetType(axVal) == .axError {
+                    return nil
+                }
+            }
+            return obj
+        }
+
+        func trimmedStringAt(_ idx: Int, maxLen: Int = 240) -> String? {
+            guard let s = rawAt(idx) as? String else { return nil }
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return nil }
+            if trimmed.count > maxLen {
+                return String(trimmed.prefix(maxLen))
+            }
+            return trimmed
+        }
+
+        // Check if role itself failed with .cannotComplete (unresponsive target app).
+        if let ptr = CFArrayGetValueAtIndex(cfArr, 0) {
+            let obj = Unmanaged<AnyObject>.fromOpaque(ptr).takeUnretainedValue()
+            if CFGetTypeID(obj) == AXValueGetTypeID() {
+                let axVal = obj as! AXValue
+                if AXValueGetType(axVal) == .axError {
+                    var innerErr = AXError.success
+                    if AXValueGetValue(axVal, .axError, &innerErr), innerErr == .cannotComplete {
+                        return AXBatchResult(failed: true)
+                    }
+                }
+            }
+        }
+
+        var res = AXBatchResult()
+        res.role = trimmedStringAt(0, maxLen: 64)
+        res.subrole = trimmedStringAt(1, maxLen: 64)
+        res.title = trimmedStringAt(2)
+        res.description = trimmedStringAt(3)
+
+        if let valObj = rawAt(4) {
+            if let s = valObj as? String {
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    res.value = trimmed.count > 240 ? String(trimmed.prefix(240)) : trimmed
+                }
+            } else if let n = valObj as? NSNumber {
+                res.value = n.stringValue
+            }
+        }
+
+        if let en = rawAt(5) {
+            if let b = en as? Bool { res.enabled = b }
+            else if let n = en as? NSNumber { res.enabled = n.boolValue }
+        }
+        if let foc = rawAt(6) {
+            if let b = foc as? Bool { res.focused = b }
+            else if let n = foc as? NSNumber { res.focused = n.boolValue }
+        }
+
+        if let pVal = rawAt(7), let sVal = rawAt(8),
+           CFGetTypeID(pVal) == AXValueGetTypeID(),
+           CFGetTypeID(sVal) == AXValueGetTypeID() {
+            var pt = CGPoint.zero
+            var sz = CGSize.zero
+            if AXValueGetValue(pVal as! AXValue, .cgPoint, &pt),
+               AXValueGetValue(sVal as! AXValue, .cgSize, &sz),
+               sz.width > 0, sz.height > 0 {
+                res.frame = RectDTO(x: Double(pt.x), y: Double(pt.y), width: Double(sz.width), height: Double(sz.height))
+            }
+        }
+
+        if includeChildren && count >= 11 {
+            if let vis = rawAt(9) as? [AXUIElement], !vis.isEmpty {
+                res.children = vis
+            } else if let all = rawAt(10) as? [AXUIElement] {
+                res.children = all
+            }
+        }
+
+        return res
+    }
+
+    private static let alwaysDescendRoles: Set<String> = [
+        "AXApplication", "AXWindow", "AXSheet", "AXPopover", "AXDrawer",
+        "AXMenu", "AXScrollArea", "AXWebArea", "AXSplitGroup",
+    ]
 
     private static let containerRoles: Set<String> = [
         "AXGroup", "AXSplitGroup", "AXScrollArea", "AXLayoutArea",
@@ -1354,7 +1758,6 @@ actor DesktopController {
         title: String?,
         description: String?,
         value: String?,
-        actions: [String],
         focused: Bool,
         frame: RectDTO?
     ) -> Bool {
@@ -1371,7 +1774,7 @@ actor DesktopController {
         if Self.containerRoles.contains(role) {
             return false
         }
-        return title != nil || description != nil || !actions.isEmpty
+        return title != nil || description != nil
     }
 
     // MARK: - Image Encoding

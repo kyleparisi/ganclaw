@@ -195,6 +195,36 @@ type ClipboardResponse struct {
 	Text string `json:"text"`
 }
 
+// TaskRequest runs an autonomous local observe-decide-act loop on the Mac.
+type TaskRequest struct {
+	Goal      string `json:"goal"`
+	App       string `json:"app,omitempty"`
+	MaxSteps  int    `json:"max_steps,omitempty"`
+	UseVision bool   `json:"use_vision,omitempty"`
+	TimeoutMS int    `json:"timeout_ms,omitempty"`
+}
+
+// TaskStepLog records per-iteration latency and actions for a desktop_task run.
+type TaskStepLog struct {
+	Iteration  int      `json:"iteration"`
+	CaptureMS  int      `json:"capture_ms"`
+	LLMMS      int      `json:"llm_ms"`
+	ActMS      int      `json:"act_ms"`
+	UsedVision bool     `json:"used_vision"`
+	Actions    []string `json:"actions"`
+	Note       string   `json:"note,omitempty"`
+}
+
+// TaskResponse is returned by POST /v1/task.
+type TaskResponse struct {
+	Done       bool          `json:"done"`
+	Summary    string        `json:"summary"`
+	Iterations int           `json:"iterations"`
+	TotalMS    int           `json:"total_ms"`
+	Model      string        `json:"model"`
+	Steps      []TaskStepLog `json:"steps"`
+}
+
 // ClientConfig configures an HTTP Client for the macOS desktop helper.
 type ClientConfig struct {
 	BaseURL string
@@ -208,6 +238,7 @@ type ClientConfig struct {
 type Client struct {
 	baseURL string
 	token   string
+	timeout time.Duration
 	http    *http.Client
 }
 
@@ -227,8 +258,9 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
+		// Per-request timeouts are applied via context in doJSONWithTimeout so
+		// multi-step /v1/task calls can exceed the default 30s single-call timeout.
 		hc = &http.Client{
-			Timeout: timeout,
 			Transport: &http.Transport{
 				DialContext: (&net.Dialer{
 					Timeout:   2 * time.Second,
@@ -243,6 +275,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	return &Client{
 		baseURL: strings.TrimRight(raw, "/"),
 		token:   cfg.Token,
+		timeout: timeout,
 		http:    hc,
 	}, nil
 }
@@ -277,9 +310,47 @@ func (c *Client) Clipboard(ctx context.Context, req ClipboardRequest) (Clipboard
 	return out, err
 }
 
+var minTaskTimeout = 120 * time.Second
+
+func (c *Client) Task(ctx context.Context, req TaskRequest) (TaskResponse, error) {
+	var out TaskResponse
+	timeout := c.timeout
+	if timeout < minTaskTimeout {
+		timeout = minTaskTimeout
+	}
+	// Give the Mac runner a deadline slightly shorter than the HTTP timeout so it
+	// stops cleanly and returns its step log instead of continuing after disconnect.
+	if req.TimeoutMS <= 0 {
+		margin := 10 * time.Second
+		if timeout <= 2*margin {
+			margin = timeout / 4
+		}
+		budgetMS := int((timeout - margin).Milliseconds())
+		if budgetMS < 5000 {
+			budgetMS = 5000
+		}
+		if budgetMS > 150000 {
+			budgetMS = 150000
+		}
+		req.TimeoutMS = budgetMS
+	}
+	err := c.doJSONWithTimeout(ctx, timeout, http.MethodPost, "/v1/task", req, &out)
+	return out, err
+}
+
 const maxResponseBytes = 20 << 20 // 20 MiB cap for screenshots
 
 func (c *Client) doJSON(ctx context.Context, method, path string, in any, out any) error {
+	return c.doJSONWithTimeout(ctx, c.timeout, method, path, in, out)
+}
+
+func (c *Client) doJSONWithTimeout(ctx context.Context, timeout time.Duration, method, path string, in any, out any) error {
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		reqCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -288,7 +359,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, in any, out an
 		}
 		body = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
+	req, err := http.NewRequestWithContext(reqCtx, method, c.baseURL+path, body)
 	if err != nil {
 		return fmt.Errorf("build request: %w", err)
 	}
@@ -304,6 +375,9 @@ func (c *Client) doJSON(ctx context.Context, method, path string, in any, out an
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if reqCtx.Err() != nil {
+			return fmt.Errorf("desktop helper request timed out after %s: %w", timeout, reqCtx.Err())
 		}
 		return fmt.Errorf("desktop helper at %s is offline or unreachable: %w", c.baseURL, err)
 	}

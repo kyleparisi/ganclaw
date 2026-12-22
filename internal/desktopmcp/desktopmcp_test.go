@@ -46,6 +46,7 @@ func TestTools(t *testing.T) {
 			"desktop_screenshot",
 			"desktop_act",
 			"desktop_clipboard",
+			"desktop_task",
 		}, names)
 	})
 
@@ -202,7 +203,7 @@ func TestTools(t *testing.T) {
 	t.Run("desktop_act rejects empty step list", func(t *testing.T) {
 		cs := connect(t, Deps{
 			Act: func(ctx context.Context, req ActRequest) (ActResponse, error) {
-				t.Fatal("should not call backend with empty steps")
+				assert.Fail(t, "should not call backend with empty steps")
 				return ActResponse{}, nil
 			},
 		})
@@ -249,7 +250,7 @@ func TestTools(t *testing.T) {
 	t.Run("desktop_clipboard rejects invalid action", func(t *testing.T) {
 		cs := connect(t, Deps{
 			Clipboard: func(ctx context.Context, req ClipboardRequest) (ClipboardResponse, error) {
-				t.Fatal("should not call backend for invalid clipboard action")
+				assert.Fail(t, "should not call backend for invalid clipboard action")
 				return ClipboardResponse{}, nil
 			},
 		})
@@ -289,6 +290,110 @@ func TestTools(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, getRes.IsError)
 		assert.Equal(t, "copied snippet", getRes.Content[0].(*mcp.TextContent).Text)
+	})
+
+	t.Run("desktop_task runs local autonomous loop and formats step timings", func(t *testing.T) {
+		cs := connect(t, Deps{
+			Task: func(ctx context.Context, req TaskRequest) (TaskResponse, error) {
+				assert.Equal(t, "Create a new note", req.Goal)
+				assert.Equal(t, "Notes", req.App)
+				assert.Equal(t, 8, req.MaxSteps)
+				assert.True(t, req.UseVision)
+				return TaskResponse{
+					Done:       true,
+					Summary:    "Created a new note in Notes",
+					Iterations: 2,
+					TotalMS:    610,
+					Model:      "gemini-2.5-flash-lite",
+					Steps: []TaskStepLog{
+						{Iteration: 1, CaptureMS: 18, LLMMS: 240, ActMS: 15, UsedVision: true, Actions: []string{"key: pressed cmd+n"}},
+						{Iteration: 2, CaptureMS: 14, LLMMS: 210, ActMS: 0, UsedVision: true, Note: "New note visible"},
+					},
+				}, nil
+			},
+		})
+
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+			Name: "desktop_task",
+			Arguments: map[string]any{
+				"goal":       "Create a new note",
+				"app":        "Notes",
+				"max_steps":  8,
+				"use_vision": true,
+			},
+		})
+
+		require.NoError(t, err)
+		assert.False(t, res.IsError)
+		require.Len(t, res.Content, 1)
+		txt := res.Content[0].(*mcp.TextContent).Text
+		assert.Contains(t, txt, "status: done (2 iteration(s), 610ms total, model=gemini-2.5-flash-lite)")
+		assert.Contains(t, txt, "summary: Created a new note in Notes")
+		assert.Contains(t, txt, "[1] cap=18ms llm=240ms act=15ms vision: key: pressed cmd+n")
+		assert.Contains(t, txt, "[2] cap=14ms llm=210ms act=0ms vision (New note visible)")
+	})
+
+	t.Run("desktop_task rejects empty goal, out-of-range max_steps, and nil handler", func(t *testing.T) {
+		cs := connect(t, Deps{
+			Task: func(ctx context.Context, req TaskRequest) (TaskResponse, error) {
+				assert.Fail(t, "should not call backend with invalid input")
+				return TaskResponse{}, nil
+			},
+		})
+
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "desktop_task",
+			Arguments: map[string]any{"goal": "   "},
+		})
+		require.NoError(t, err)
+		assert.True(t, res.IsError)
+
+		resNeg, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "desktop_task",
+			Arguments: map[string]any{"goal": "Click OK", "max_steps": -1},
+		})
+		require.NoError(t, err)
+		assert.True(t, resNeg.IsError)
+
+		resHigh, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "desktop_task",
+			Arguments: map[string]any{"goal": "Click OK", "max_steps": 26},
+		})
+		require.NoError(t, err)
+		assert.True(t, resHigh.IsError)
+
+		unconfigured := connect(t, Deps{})
+		resNil, err := unconfigured.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "desktop_task",
+			Arguments: map[string]any{"goal": "Click OK"},
+		})
+		require.NoError(t, err)
+		assert.True(t, resNil.IsError)
+		assert.Contains(t, resNil.Content[0].(*mcp.TextContent).Text, "not configured")
+	})
+
+	t.Run("desktop_task formats incomplete run with empty model and no steps", func(t *testing.T) {
+		cs := connect(t, Deps{
+			Task: func(ctx context.Context, req TaskRequest) (TaskResponse, error) {
+				assert.Equal(t, "Notes", req.App)
+				return TaskResponse{
+					Done:       false,
+					Summary:    "timed out before finishing",
+					Iterations: 0,
+					TotalMS:    90000,
+				}, nil
+			},
+		})
+
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "desktop_task",
+			Arguments: map[string]any{"goal": "Wait", "app": "  Notes  "},
+		})
+
+		require.NoError(t, err)
+		assert.False(t, res.IsError)
+		txt := res.Content[0].(*mcp.TextContent).Text
+		assert.Equal(t, "status: incomplete (0 iteration(s), 90000ms total)\nsummary: timed out before finishing", txt)
 	})
 }
 
@@ -352,5 +457,65 @@ func TestClient(t *testing.T) {
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "offline or unreachable")
+	})
+
+	t.Run("Task posts to /v1/task with computed timeout_ms and honors minTaskTimeout floor", func(t *testing.T) {
+		origFloor := minTaskTimeout
+		minTaskTimeout = 400 * time.Millisecond
+		t.Cleanup(func() { minTaskTimeout = origFloor })
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodPost, r.Method)
+			assert.Equal(t, "/v1/task", r.URL.Path)
+			var in TaskRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&in))
+			assert.Equal(t, "Focus search bar", in.Goal)
+			assert.Equal(t, "Notes", in.App)
+			assert.GreaterOrEqual(t, in.TimeoutMS, 5000)
+			// Sleep past ClientConfig.Timeout (60ms) but under minTaskTimeout (400ms).
+			time.Sleep(120 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(TaskResponse{
+				Done:       true,
+				Summary:    "Focused search bar",
+				Iterations: 1,
+				TotalMS:    290,
+				Model:      "gemini-2.5-flash-lite",
+			})
+		}))
+		t.Cleanup(srv.Close)
+
+		c, err := subject(ClientConfig{BaseURL: srv.URL, Token: "tok", Timeout: 60 * time.Millisecond})
+		require.NoError(t, err)
+
+		res, err := c.Task(context.Background(), TaskRequest{Goal: "Focus search bar", App: "Notes"})
+
+		require.NoError(t, err)
+		assert.True(t, res.Done)
+		assert.Equal(t, 290, res.TotalMS)
+		assert.Equal(t, "gemini-2.5-flash-lite", res.Model)
+	})
+
+	t.Run("Reports per-request timeout separately from offline and caller cancellation", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-time.After(500 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		c, err := subject(ClientConfig{BaseURL: srv.URL, Timeout: 60 * time.Millisecond})
+		require.NoError(t, err)
+
+		_, err = c.State(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "timed out after")
+		assert.NotContains(t, err.Error(), "offline or unreachable")
+
+		callerCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = c.State(callerCtx)
+		assert.ErrorIs(t, err, context.Canceled)
 	})
 }

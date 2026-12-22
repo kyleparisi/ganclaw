@@ -7,16 +7,18 @@ final class LoopbackHTTPServer: @unchecked Sendable {
     let port: UInt16
     private let token: String?
     private let controller: DesktopController
+    private let taskRunner: TaskRunner?
     private let queue = DispatchQueue(label: "dev.ganclaw.desktop.http", qos: .userInitiated)
     private var listener: NWListener?
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
-    private let idleTimeoutSeconds: Double = 120.0
+    private let idleTimeoutSeconds: Double = 180.0
 
-    init(port: UInt16, token: String?, controller: DesktopController) {
+    init(port: UInt16, token: String?, controller: DesktopController, taskRunner: TaskRunner? = nil) {
         self.port = port
         self.token = (token?.isEmpty == false) ? token : nil
         self.controller = controller
+        self.taskRunner = taskRunner
         self.encoder = JSONEncoder()
         self.decoder = JSONDecoder()
     }
@@ -52,36 +54,57 @@ final class LoopbackHTTPServer: @unchecked Sendable {
         listener = nil
     }
 
+    private final class ConnectionState: @unchecked Sendable {
+        var activeTask: Task<Void, Never>?
+        var closed: Bool = false
+    }
+
     private func handleConnection(_ conn: NWConnection) {
-        conn.start(queue: queue)
+        let state = ConnectionState()
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.setEventHandler {
-            timer.cancel()
-            conn.cancel()
+        timer.setEventHandler { [weak self] in
+            self?.closeConnection(conn, timer: timer, state: state)
         }
+        conn.stateUpdateHandler = { [weak self] nwState in
+            switch nwState {
+            case .failed, .cancelled:
+                self?.closeConnection(conn, timer: timer, state: state)
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
         resetIdleTimer(timer)
         timer.resume()
-        readLoop(conn: conn, buffer: Data(), timer: timer)
+        readLoop(conn: conn, buffer: Data(), timer: timer, state: state)
     }
 
     private func resetIdleTimer(_ timer: DispatchSourceTimer) {
         timer.schedule(deadline: .now() + idleTimeoutSeconds)
     }
 
-    private func closeConnection(_ conn: NWConnection, timer: DispatchSourceTimer) {
+    private func pauseIdleTimer(_ timer: DispatchSourceTimer) {
+        timer.schedule(deadline: .distantFuture)
+    }
+
+    private func closeConnection(_ conn: NWConnection, timer: DispatchSourceTimer, state: ConnectionState) {
+        guard !state.closed else { return }
+        state.closed = true
+        state.activeTask?.cancel()
+        state.activeTask = nil
         timer.cancel()
         conn.cancel()
     }
 
-    private func readLoop(conn: NWConnection, buffer: Data, timer: DispatchSourceTimer) {
+    private func readLoop(conn: NWConnection, buffer: Data, timer: DispatchSourceTimer, state: ConnectionState) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] content, _, isComplete, error in
             guard let self else {
                 timer.cancel()
                 conn.cancel()
                 return
             }
-            if error != nil {
-                self.closeConnection(conn, timer: timer)
+            if error != nil || state.closed {
+                self.closeConnection(conn, timer: timer, state: state)
                 return
             }
             self.resetIdleTimer(timer)
@@ -89,29 +112,32 @@ final class LoopbackHTTPServer: @unchecked Sendable {
             if let chunk = content, !chunk.isEmpty {
                 buf.append(chunk)
             }
-            self.processBuffer(conn: conn, buffer: buf, isEOF: isComplete, timer: timer)
+            self.processBuffer(conn: conn, buffer: buf, isEOF: isComplete, timer: timer, state: state)
         }
     }
 
-    private func processBuffer(conn: NWConnection, buffer: Data, isEOF: Bool, timer: DispatchSourceTimer) {
+    private func processBuffer(conn: NWConnection, buffer: Data, isEOF: Bool, timer: DispatchSourceTimer, state: ConnectionState) {
         switch HTTPCodec.parseRequest(from: buffer) {
         case .incomplete:
             if isEOF {
-                closeConnection(conn, timer: timer)
+                closeConnection(conn, timer: timer, state: state)
             } else {
-                readLoop(conn: conn, buffer: buffer, timer: timer)
+                readLoop(conn: conn, buffer: buffer, timer: timer, state: state)
             }
         case .invalid(let reason):
             let body = (try? encoder.encode(ErrorResponseDTO(reason))) ?? Data("{\"error\":\"bad request\"}".utf8)
             let wire = HTTPCodec.encodeResponse(status: 400, reason: "Bad Request", body: body, keepAlive: false)
             conn.send(content: wire, completion: .contentProcessed { _ in
-                self.closeConnection(conn, timer: timer)
+                self.closeConnection(conn, timer: timer, state: state)
             })
         case .request(let req, let consumed):
             let remainder = Data(buffer.dropFirst(consumed))
             let hasMoreBuffered = !remainder.isEmpty
             let keepAlive = !req.wantsClose && (!isEOF || hasMoreBuffered)
-            Task { [weak self] in
+            // Suspend the idle timer while a request (e.g. multi-step /v1/task) is executing
+            // so the socket is not closed mid-response.
+            pauseIdleTimer(timer)
+            let task = Task { [weak self] in
                 guard let self else {
                     timer.cancel()
                     conn.cancel()
@@ -119,22 +145,27 @@ final class LoopbackHTTPServer: @unchecked Sendable {
                 }
                 let wire = await self.dispatch(req, keepAlive: keepAlive)
                 self.queue.async {
+                    state.activeTask = nil
+                    if state.closed {
+                        return
+                    }
                     self.resetIdleTimer(timer)
                     conn.send(content: wire, completion: .contentProcessed { sendErr in
-                        if sendErr != nil || req.wantsClose {
-                            self.closeConnection(conn, timer: timer)
+                        if sendErr != nil || req.wantsClose || state.closed {
+                            self.closeConnection(conn, timer: timer, state: state)
                             return
                         }
                         if !remainder.isEmpty {
-                            self.processBuffer(conn: conn, buffer: remainder, isEOF: isEOF, timer: timer)
+                            self.processBuffer(conn: conn, buffer: remainder, isEOF: isEOF, timer: timer, state: state)
                         } else if isEOF {
-                            self.closeConnection(conn, timer: timer)
+                            self.closeConnection(conn, timer: timer, state: state)
                         } else {
-                            self.readLoop(conn: conn, buffer: Data(), timer: timer)
+                            self.readLoop(conn: conn, buffer: Data(), timer: timer, state: state)
                         }
                     })
                 }
             }
+            state.activeTask = task
         }
     }
 
@@ -188,6 +219,16 @@ final class LoopbackHTTPServer: @unchecked Sendable {
             case ("POST", "/v1/clipboard"):
                 let input = try decodeJSON(ClipboardRequestDTO.self, from: req.body)
                 let out = try await controller.clipboard(input)
+                return encodeJSON(status: 200, reason: "OK", value: out, keepAlive: keepAlive)
+
+            case ("POST", "/v1/task"):
+                guard let runner = taskRunner else {
+                    throw DesktopError.notImplemented(
+                        "desktop_task runner is not configured (pass --runner-key-file or set GANCLAW_RUNNER_KEY_FILE)"
+                    )
+                }
+                let input = try decodeJSON(TaskRequestDTO.self, from: req.body)
+                let out = try await runner.run(input)
                 return encodeJSON(status: 200, reason: "OK", value: out, keepAlive: keepAlive)
 
             default:

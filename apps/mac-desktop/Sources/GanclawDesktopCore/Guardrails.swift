@@ -108,6 +108,41 @@ public enum Guardrails {
         return (local, global)
     }
 
+    /// Returns true if two rectangles overlap in logical screen coordinates.
+    public static func rectsIntersect(_ a: RectDTO, _ b: RectDTO) -> Bool {
+        guard a.width > 0, a.height > 0, b.width > 0, b.height > 0 else { return false }
+        return a.x < b.x + b.width
+            && a.x + a.width > b.x
+            && a.y < b.y + b.height
+            && a.y + a.height > b.y
+    }
+
+    /// Returns true only when `targetFrame` (at `targetLayer`) can be safely cropped
+    /// from a display buffer without capturing pixels from any window layered above it
+    /// (including smaller overlays or same-app sheets) and while contained in `display`.
+    public static func canFastCropWindow(
+        targetFrame: RectDTO,
+        targetLayer: Int,
+        windowsAbove: [RectDTO],
+        display: RectDTO
+    ) -> Bool {
+        guard targetLayer == 0, targetFrame.width >= 1, targetFrame.height >= 1 else {
+            return false
+        }
+        guard targetFrame.x >= display.x - 1,
+              targetFrame.y >= display.y - 1,
+              targetFrame.x + targetFrame.width <= display.x + display.width + 1,
+              targetFrame.y + targetFrame.height <= display.y + display.height + 1 else {
+            return false
+        }
+        for above in windowsAbove {
+            if rectsIntersect(above, targetFrame) {
+                return false
+            }
+        }
+        return true
+    }
+
     /// Constant-time comparison for Bearer tokens.
     public static func tokensMatch(_ a: String, _ b: String) -> Bool {
         let ab = Array(a.utf8)
