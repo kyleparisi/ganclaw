@@ -12,6 +12,7 @@ extension SpeechClient {
             speak: { engine.speak($0, done: $1) },
             playAudio: { engine.playAudio($0, done: $1) },
             stopSpeaking: { engine.stopSpeaking() },
+            relinquishAudioSession: { engine.relinquishAudioSession() },
             voices: {
                 let all = AVSpeechSynthesisVoice.speechVoices()
                     .filter { !$0.voiceTraits.contains(.isNoveltyVoice) }
@@ -538,6 +539,13 @@ private final class LiveSpeech: NSObject, AVSpeechSynthesizerDelegate, AVAudioPl
 
     func stopSpeaking() {
         stopSpeaking(notify: true)
+    }
+
+    func relinquishAudioSession() {
+        releaseTimer?.invalidate()
+        releaseTimer = nil
+        outputActive = false
+        Self.sessionQueue.sync {}
     }
 
     private func stopSpeaking(notify: Bool) {

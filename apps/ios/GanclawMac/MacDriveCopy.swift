@@ -14,8 +14,13 @@ enum MacDriveCopy {
         }
     }
 
-    static func subtitle(phase: DrivePhase, muted: Bool) -> String {
+    static func subtitle(phase: DrivePhase, muted: Bool, liveRealtime: Bool = false) -> String {
         if muted { return "Mic muted · click Unmute or press Space" }
+        if liveRealtime {
+            return phase == .speaking
+                ? "Live voice · speak anytime to interrupt"
+                : "Live voice · talk naturally"
+        }
         guard phase == .speaking else { return "Always listening · just talk" }
         return "Your turn when it's done · click Stop to skip"
     }

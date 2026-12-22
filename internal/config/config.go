@@ -75,8 +75,9 @@ type Contact struct {
 // App configures the channel for ganclaw's native apps: HTTPS for requests
 // and a WebSocket for live updates. Off unless Listen is set.
 type App struct {
-	APNs  apns.Config `toml:"apns"`
-	Drive DriveMode   `toml:"drive"`
+	APNs     apns.Config `toml:"apns"`
+	Drive    DriveMode   `toml:"drive"`
+	Realtime Realtime    `toml:"realtime"`
 	// Listen is the address to serve on, e.g. "0.0.0.0:8443". Without
 	// TLSCert/TLSKey it must be a loopback address, for use behind a
 	// reverse proxy that terminates TLS: device tokens never cross the
@@ -100,6 +101,16 @@ type DriveMode struct {
 	CodexModel       string `toml:"codex_model"`
 	ClaudeModel      string `toml:"claude_model"`
 	AntigravityModel string `toml:"antigravity_model"`
+}
+
+// Realtime configures live full-duplex WebRTC voice for native app Drive Mode
+// using Codex's built-in realtime v3 conversation (ChatGPT subscription login,
+// no extra API key). Disabled unless Enabled is true.
+type Realtime struct {
+	Enabled bool `toml:"enabled"`
+	// Voice selects the Codex realtime voice (e.g. "marin", "cedar", "alloy",
+	// "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"). Optional.
+	Voice string `toml:"voice"`
 }
 
 // Enabled reports whether the app channel is configured.

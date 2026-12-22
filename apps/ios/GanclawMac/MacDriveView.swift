@@ -32,7 +32,7 @@ struct MacDriveView: View {
                                 .tracking(1.4)
                                 .foregroundStyle(d.muted && d.phase == .listening ? Theme.muted : Theme.amberText)
                                 .control("drive.phase", label: MacDriveCopy.phaseTitle(phase: d.phase, muted: d.muted, agent: d.agent, heardEmpty: d.heard.isEmpty))
-                            Text(MacDriveCopy.subtitle(phase: d.phase, muted: d.muted))
+                            Text(MacDriveCopy.subtitle(phase: d.phase, muted: d.muted, liveRealtime: d.liveRealtime))
                                 .font(.system(size: 13))
                                 .foregroundStyle(Theme.text2)
                                 .multilineTextAlignment(.center)
@@ -278,7 +278,7 @@ struct MacDriveView: View {
                     title: "Repeat",
                     hint: nil,
                     accessibilityLabel: "Repeat last answer",
-                    enabled: d.lastAnswer != nil
+                    enabled: !d.liveRealtime && d.lastAnswer != nil
                 ) { store.repeatLastAnswer() }
             }
 

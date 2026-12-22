@@ -100,6 +100,13 @@ allow_users = [123456789]
 # claude_model = "haiku"
 # codex_model = "gpt-5.4-mini"
 # antigravity_model = ""
+#
+# Optional: live full-duplex WebRTC voice for Drive Mode via Codex's built-in
+# realtime v3 conversation (uses your existing Codex login, no extra API key).
+# Native apps fall back to turn-by-turn Drive Mode when disabled or unavailable.
+# [app.realtime]
+# enabled = true
+# voice = "marin"
 
 # Health alerts from `ganclaw check` (see deploy/ganclaw-check.timer).
 # Uses no AI: provider status, bot polling and HTTP probes only.

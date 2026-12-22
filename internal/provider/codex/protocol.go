@@ -11,8 +11,13 @@ type clientInfo struct {
 	Version string `json:"version"`
 }
 
+type clientCapabilities struct {
+	ExperimentalAPI bool `json:"experimentalApi,omitempty"`
+}
+
 type initializeParams struct {
-	ClientInfo clientInfo `json:"clientInfo"`
+	ClientInfo   clientInfo          `json:"clientInfo"`
+	Capabilities *clientCapabilities `json:"capabilities,omitempty"`
 }
 
 type initializeResponse struct {
@@ -126,6 +131,60 @@ type rateLimitWindow struct {
 	UsedPercent        float64 `json:"usedPercent"`
 	WindowDurationMins int64   `json:"windowDurationMins"`
 	ResetsAt           int64   `json:"resetsAt"` // unix seconds
+}
+
+// thread/realtime/* (experimental v3 WebRTC)
+
+type realtimeTransport struct {
+	Type string `json:"type"`          // "webrtc"
+	SDP  string `json:"sdp,omitempty"` // client SDP offer
+}
+
+type threadRealtimeStartParams struct {
+	ThreadID                  string            `json:"threadId"`
+	OutputModality            string            `json:"outputModality"` // "audio"
+	Version                   string            `json:"version,omitempty"`
+	Voice                     string            `json:"voice,omitempty"`
+	Transport                 realtimeTransport `json:"transport"`
+	DelegationAckFiller       *bool             `json:"delegationAckFiller,omitempty"`
+	RealtimeStartInstructions string            `json:"realtimeStartInstructions,omitempty"`
+}
+
+type threadRealtimeStopParams struct {
+	ThreadID string `json:"threadId"`
+}
+
+type threadRealtimeStartedNotification struct {
+	ThreadID          string `json:"threadId"`
+	RealtimeSessionID string `json:"realtimeSessionId"`
+	Version           string `json:"version"`
+}
+
+type threadRealtimeSDPNotification struct {
+	ThreadID string `json:"threadId"`
+	SDP      string `json:"sdp"`
+}
+
+type threadRealtimeTranscriptDeltaNotification struct {
+	ThreadID string `json:"threadId"`
+	Role     string `json:"role"`
+	Delta    string `json:"delta"`
+}
+
+type threadRealtimeTranscriptDoneNotification struct {
+	ThreadID string `json:"threadId"`
+	Role     string `json:"role"`
+	Text     string `json:"text"`
+}
+
+type threadRealtimeErrorNotification struct {
+	ThreadID string `json:"threadId"`
+	Message  string `json:"message"`
+}
+
+type threadRealtimeClosedNotification struct {
+	ThreadID string `json:"threadId"`
+	Reason   string `json:"reason"`
 }
 
 // Notifications.
