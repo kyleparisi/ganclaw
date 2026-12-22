@@ -22,24 +22,32 @@ STATE="$HOME/Library/Application Support/ganclaw"
 CONF="$STATE/tunnel.conf"
 ENV_RUNNER_URL="${GANCLAW_RUNNER_URL:-}"
 ENV_RUNNER_MODEL="${GANCLAW_RUNNER_MODEL:-}"
+ENV_LIVE_MODEL="${GANCLAW_LIVE_MODEL:-}"
 REMOTE_PORT="" REMOTE_SSH_PORT="" REMOTE_DESKTOP_PORT=""
-SAVED_RUNNER_URL="" SAVED_RUNNER_MODEL=""
+SAVED_RUNNER_URL="" SAVED_RUNNER_MODEL="" SAVED_LIVE_MODEL=""
 # shellcheck source=/dev/null
 [ -f "$CONF" ] && . "$CONF"
 RUNNER_URL="${ENV_RUNNER_URL:-$SAVED_RUNNER_URL}"
 [ "$RUNNER_URL" = default ] && RUNNER_URL=""
 RUNNER_MODEL="${ENV_RUNNER_MODEL:-$SAVED_RUNNER_MODEL}"
 [ "$RUNNER_MODEL" = default ] && RUNNER_MODEL=""
+LIVE_MODEL="${ENV_LIVE_MODEL:-$SAVED_LIVE_MODEL}"
+[ "$LIVE_MODEL" = default ] && LIVE_MODEL=""
 if [ -n "$RUNNER_URL" ]; then
   case "$RUNNER_URL" in
-    *[\<\>\&\"\'[:space:]]*) echo "GANCLAW_RUNNER_URL contains unsupported characters or whitespace" >&2; exit 1 ;;
-    https://*|http://127.0.0.1*|http://localhost*|http://\[::1\]*) ;;
+    *[\<\>\&\"\'@[:space:]]*) echo "GANCLAW_RUNNER_URL contains unsupported characters or whitespace" >&2; exit 1 ;;
+    https://*|http://127.0.0.1[:/]*|http://127.0.0.1|http://localhost[:/]*|http://localhost|http://\[::1\][:/]*|http://\[::1\]) ;;
     *) echo "GANCLAW_RUNNER_URL must use https:// (plain http:// is allowed only for loopback)" >&2; exit 1 ;;
   esac
 fi
 if [ -n "$RUNNER_MODEL" ]; then
   case "$RUNNER_MODEL" in
     *[\<\>\&\"\'[:space:]]*) echo "GANCLAW_RUNNER_MODEL contains unsupported characters or whitespace" >&2; exit 1 ;;
+  esac
+fi
+if [ -n "$LIVE_MODEL" ]; then
+  case "$LIVE_MODEL" in
+    *[\<\>\&\"\'[:space:]]*) echo "GANCLAW_LIVE_MODEL contains unsupported characters or whitespace" >&2; exit 1 ;;
   esac
 fi
 REMOTE_PORT="${2:-${REMOTE_PORT:-9223}}"
@@ -136,8 +144,8 @@ for old in "$STATE/chrome_tunnel_key" "$HOME/.ssh/ganclaw_chrome_tunnel"; do
 done
 [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N "" -C "ganclaw-tunnel" -f "$KEY"
 chmod 600 "$KEY"
-printf "REMOTE_PORT=%s\nREMOTE_SSH_PORT=%s\nREMOTE_DESKTOP_PORT=%s\nSAVED_RUNNER_URL='%s'\nSAVED_RUNNER_MODEL='%s'\n" \
-  "$REMOTE_PORT" "$REMOTE_SSH_PORT" "$REMOTE_DESKTOP_PORT" "$RUNNER_URL" "$RUNNER_MODEL" > "$CONF"
+printf "REMOTE_PORT=%s\nREMOTE_SSH_PORT=%s\nREMOTE_DESKTOP_PORT=%s\nSAVED_RUNNER_URL='%s'\nSAVED_RUNNER_MODEL='%s'\nSAVED_LIVE_MODEL='%s'\n" \
+  "$REMOTE_PORT" "$REMOTE_SSH_PORT" "$REMOTE_DESKTOP_PORT" "$RUNNER_URL" "$RUNNER_MODEL" "$LIVE_MODEL" > "$CONF"
 
 cat > "$AGENTS/dev.ganclaw.agent-chrome.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -250,6 +258,10 @@ if [ -n "$REMOTE_DESKTOP_PORT" ]; then
   if [ -n "$RUNNER_MODEL" ]; then
     RUNNER_ARGS_XML="${RUNNER_ARGS_XML}
     <string>--runner-model</string><string>$RUNNER_MODEL</string>"
+  fi
+  if [ -n "$LIVE_MODEL" ]; then
+    RUNNER_ARGS_XML="${RUNNER_ARGS_XML}
+    <string>--live-model</string><string>$LIVE_MODEL</string>"
   fi
 
   cat > "$AGENTS/dev.ganclaw.desktop.plist" <<EOF

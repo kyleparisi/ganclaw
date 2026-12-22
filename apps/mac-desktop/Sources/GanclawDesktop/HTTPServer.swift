@@ -222,14 +222,51 @@ final class LoopbackHTTPServer: @unchecked Sendable {
                 return encodeJSON(status: 200, reason: "OK", value: out, keepAlive: keepAlive)
 
             case ("POST", "/v1/task"):
-                guard let runner = taskRunner else {
-                    throw DesktopError.notImplemented(
-                        "desktop_task runner is not configured (pass --runner-key-file or set GANCLAW_RUNNER_KEY_FILE)"
-                    )
-                }
                 let input = try decodeJSON(TaskRequestDTO.self, from: req.body)
-                let out = try await runner.run(input)
-                return encodeJSON(status: 200, reason: "OK", value: out, keepAlive: keepAlive)
+                if let runner = taskRunner {
+                    let out = try await runner.run(input)
+                    return encodeJSON(status: 200, reason: "OK", value: out, keepAlive: keepAlive)
+                }
+                // Even without a cloud API key, serve deterministic Tier 0 local commands & Vision OCR.
+                let goal = input.goal.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !goal.isEmpty else {
+                    throw DesktopError.badRequest("goal must not be empty")
+                }
+                let targetApp = input.app?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let nonEmptyApp = (targetApp?.isEmpty == false) ? targetApp : nil
+                let t0 = Date()
+                if let appName = nonEmptyApp {
+                    _ = try await controller.act(ActRequestDTO(steps: [ActionStepDTO(action: "activate", app: appName)]))
+                }
+                if let fast = try await controller.tryFastLocalCommand(
+                    goal,
+                    targetApp: nonEmptyApp,
+                    lockToTargetApp: nonEmptyApp != nil
+                ) {
+                    let totalMS = max(1, Int((Date().timeIntervalSince(t0) * 1000.0).rounded()))
+                    let out = TaskResponseDTO(
+                        done: true,
+                        summary: fast.summary,
+                        iterations: 1,
+                        totalMS: totalMS,
+                        model: fast.tier,
+                        steps: [
+                            TaskStepLogDTO(
+                                iteration: 1,
+                                captureMS: 0,
+                                llmMS: 0,
+                                actMS: totalMS,
+                                usedVision: fast.tier == "vision-ocr",
+                                actions: [fast.detail],
+                                note: fast.summary
+                            ),
+                        ]
+                    )
+                    return encodeJSON(status: 200, reason: "OK", value: out, keepAlive: keepAlive)
+                }
+                throw DesktopError.notImplemented(
+                    "desktop_task runner is not configured for open-ended tasks (pass --runner-key-file or set GANCLAW_RUNNER_KEY_FILE)"
+                )
 
             default:
                 return encodeError(status: 404, reason: "Not Found", message: "unknown route \(req.method) \(req.path)", keepAlive: keepAlive)
