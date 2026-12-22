@@ -132,10 +132,42 @@ Pass a fourth argument to build, start, and forward `GanclawDesktop.app`
    name = "desktop"
    command = "/usr/local/lib/ganclaw/ganclaw"
    args = ["desktop-mcp", "-url", "http://127.0.0.1:9444", "-token-file", "/etc/ganclaw/desktop.token"]
-   description = "Native macOS desktop automation (Accessibility tree, ScreenCaptureKit screenshots, batched clicks/typing). Offline when the Mac is off."
+   tool_timeout_sec = 180
+   description = "Native macOS desktop automation (Accessibility tree, ScreenCaptureKit screenshots, batched clicks/typing, and fast local desktop_task runner). Offline when the Mac is off."
    ```
 
 By default `GanclawDesktop.app` binds only to `127.0.0.1`, requires the bearer
 token on all action/capture endpoints, blocks capture and typing when password
 managers or secure password fields (`AXSecureTextField`) are focused, and can
 be paused with one click from the menu bar.
+
+### Optional: Fast local `desktop_task` runner
+
+For low-latency multi-step GUI control (eliminating per-click server round-trips),
+`GanclawDesktop.app` can run an autonomous local observe-decide-act loop via the
+`desktop_task` MCP tool. It talks directly from the Mac to any OpenAI-compatible
+chat completions endpoint (HTTPS required for remote endpoints; plain HTTP is
+allowed only for loopback), defaulting to **Gemini 2.5 Flash-Lite**
+(`gemini-2.5-flash-lite` with reasoning disabled for minimum latency).
+
+Note that `desktop_task` sends Accessibility trees and screenshots of the target
+window directly from the Mac to the configured model provider. Sensitive apps
+(password managers), `AXSecureTextField` values, and all actions remain subject
+to `GanclawDesktop.app`'s guardrails and one-click Pause switch.
+
+To enable it without recording your API key in shell history (copy the key to
+your clipboard first):
+
+```sh
+mkdir -p "$HOME/Library/Application Support/ganclaw"
+(umask 077 && pbpaste > "$HOME/Library/Application Support/ganclaw/runner.key")
+./setup-mac.sh ganclaw-user@your-server 9223 2223 9444
+```
+
+To use a different OpenAI-compatible provider (e.g. OpenAI `gpt-5.4-nano`,
+OpenRouter, or a local MLX/Ollama server on `http://127.0.0.1:8000/v1/chat/completions`),
+set `GANCLAW_RUNNER_URL` and `GANCLAW_RUNNER_MODEL` when running `setup-mac.sh`
+(values are persisted in `tunnel.conf`; pass `default` to reset, and local
+loopback URLs work without `runner.key`). Keep `tool_timeout_sec = 180` on the
+`[[mcp_servers]]` entry so multi-step tasks have headroom beyond the default 60s
+tool timeout.

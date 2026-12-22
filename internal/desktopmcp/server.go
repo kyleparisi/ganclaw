@@ -18,6 +18,7 @@ type Deps struct {
 	Screenshot func(context.Context, ScreenshotRequest) (ScreenshotResponse, error)
 	Act        func(context.Context, ActRequest) (ActResponse, error)
 	Clipboard  func(context.Context, ClipboardRequest) (ClipboardResponse, error)
+	Task       func(context.Context, TaskRequest) (TaskResponse, error)
 }
 
 type stateIn struct{}
@@ -53,6 +54,13 @@ type actIn struct {
 type clipboardIn struct {
 	Action string `json:"action" jsonschema:"get or set"`
 	Text   string `json:"text,omitempty" jsonschema:"Text to place on the clipboard when action is set"`
+}
+
+type taskIn struct {
+	Goal      string `json:"goal" jsonschema:"Plain-English GUI goal to accomplish on the Mac (e.g. 'Open Notes and create a new note titled Grocery List')"`
+	App       string `json:"app,omitempty" jsonschema:"Optional application name or bundle ID to activate and target first"`
+	MaxSteps  int    `json:"max_steps,omitempty" jsonschema:"Maximum observe-decide-act iterations (default 12, max 25)"`
+	UseVision bool   `json:"use_vision,omitempty" jsonschema:"Attach a fast screenshot on every step instead of only when the Accessibility tree is sparse"`
 }
 
 // NewServer returns an MCP server exposing native macOS desktop controls.
@@ -195,6 +203,34 @@ func NewServer(d Deps, version string) *mcp.Server {
 		}, nil, nil
 	})
 
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "desktop_task",
+		Description: "Run a fast, autonomous multi-step GUI task directly on the Mac using a low-latency local observe-decide-act loop (zero server round-trip per click). Prefer this over calling desktop_snapshot/desktop_act repeatedly for multi-step UI interactions.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in taskIn) (*mcp.CallToolResult, any, error) {
+		if d.Task == nil {
+			return nil, nil, errors.New("desktop_task is not configured")
+		}
+		goal := strings.TrimSpace(in.Goal)
+		if goal == "" {
+			return nil, nil, errors.New("goal must not be empty")
+		}
+		if in.MaxSteps < 0 || in.MaxSteps > 25 {
+			return nil, nil, errors.New("max_steps must be between 1 and 25")
+		}
+		res, err := d.Task(ctx, TaskRequest{
+			Goal:      goal,
+			App:       strings.TrimSpace(in.App),
+			MaxSteps:  in.MaxSteps,
+			UseVision: in.UseVision,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: formatTask(res)}},
+		}, nil, nil
+	})
+
 	return s
 }
 
@@ -306,4 +342,38 @@ func formatScreenshotContent(shot ScreenshotResponse) ([]mcp.Content, error) {
 		&mcp.TextContent{Text: meta.String()},
 		&mcp.ImageContent{Data: raw, MIMEType: mime},
 	}, nil
+}
+
+func formatTask(r TaskResponse) string {
+	var b strings.Builder
+	status := "incomplete"
+	if r.Done {
+		status = "done"
+	}
+	fmt.Fprintf(&b, "status: %s (%d iteration(s), %dms total", status, r.Iterations, r.TotalMS)
+	if r.Model != "" {
+		fmt.Fprintf(&b, ", model=%s", r.Model)
+	}
+	b.WriteString(")\n")
+	if strings.TrimSpace(r.Summary) != "" {
+		fmt.Fprintf(&b, "summary: %s\n", strings.TrimSpace(r.Summary))
+	}
+	if len(r.Steps) > 0 {
+		b.WriteString("steps:\n")
+		for _, st := range r.Steps {
+			vis := ""
+			if st.UsedVision {
+				vis = " vision"
+			}
+			fmt.Fprintf(&b, "- [%d] cap=%dms llm=%dms act=%dms%s", st.Iteration, st.CaptureMS, st.LLMMS, st.ActMS, vis)
+			if len(st.Actions) > 0 {
+				fmt.Fprintf(&b, ": %s", strings.Join(st.Actions, "; "))
+			}
+			if strings.TrimSpace(st.Note) != "" {
+				fmt.Fprintf(&b, " (%s)", strings.TrimSpace(st.Note))
+			}
+			b.WriteByte('\n')
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
 }

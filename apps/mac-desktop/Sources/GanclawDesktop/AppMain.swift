@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import GanclawDesktopCore
 
 struct LaunchOptions {
     var port: UInt16 = 9444
@@ -10,10 +11,16 @@ struct LaunchOptions {
     var allowSensitive: Bool = false
     var showMenuBar: Bool = true
     var checkPermissionsOnly: Bool = false
+    var runnerURL: URL = RunnerConfig.defaultEndpoint
+    var runnerModel: String = RunnerConfig.defaultModel
+    var runnerAPIKey: String?
+    var runnerConfigured: Bool = false
 
     static func parse(args: [String], env: [String: String]) throws -> LaunchOptions {
         var opts = LaunchOptions()
         var tokenFilePath: String?
+        var runnerKeyFilePath: String?
+        var explicitRunnerURL: String?
         if let rawPort = env["GANCLAW_DESKTOP_PORT"], let p = UInt16(rawPort) {
             opts.port = p
         }
@@ -24,6 +31,17 @@ struct LaunchOptions {
             tokenFilePath = tf
         } else if let envTok = env["GANCLAW_DESKTOP_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envTok.isEmpty {
             opts.token = envTok
+        }
+        if let ru = env["GANCLAW_RUNNER_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines), !ru.isEmpty {
+            explicitRunnerURL = ru
+        }
+        if let rm = env["GANCLAW_RUNNER_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines), !rm.isEmpty {
+            opts.runnerModel = rm
+        }
+        if let kf = env["GANCLAW_RUNNER_KEY_FILE"], !kf.isEmpty {
+            runnerKeyFilePath = kf
+        } else if let envKey = env["GANCLAW_RUNNER_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envKey.isEmpty {
+            opts.runnerAPIKey = envKey
         }
 
         var i = 1
@@ -43,6 +61,29 @@ struct LaunchOptions {
                 tokenFilePath = args[i + 1]
                 opts.token = nil
                 i += 1
+            case "--runner-url":
+                guard i + 1 < args.count else {
+                    throw DesktopError.badRequest("--runner-url requires an http(s) URL")
+                }
+                explicitRunnerURL = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                i += 1
+            case "--runner-model":
+                guard i + 1 < args.count else {
+                    throw DesktopError.badRequest("--runner-model requires a model name")
+                }
+                let m = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !m.isEmpty else {
+                    throw DesktopError.badRequest("--runner-model must not be empty")
+                }
+                opts.runnerModel = m
+                i += 1
+            case "--runner-key-file":
+                guard i + 1 < args.count else {
+                    throw DesktopError.badRequest("--runner-key-file requires a path")
+                }
+                runnerKeyFilePath = args[i + 1]
+                opts.runnerAPIKey = nil
+                i += 1
             case "--insecure-no-auth":
                 opts.insecureNoAuth = true
             case "--allow-sensitive":
@@ -60,6 +101,33 @@ struct LaunchOptions {
         if opts.checkPermissionsOnly {
             return opts
         }
+
+        var isLocalRunnerURL = false
+        if let rawURL = explicitRunnerURL {
+            guard let validated = TaskRunnerCore.validateEndpointURL(rawURL) else {
+                throw DesktopError.badRequest(
+                    "invalid --runner-url '\(rawURL)': must use https:// (plain http:// is allowed only for loopback 127.0.0.1/localhost/::1)"
+                )
+            }
+            opts.runnerURL = validated.url
+            isLocalRunnerURL = validated.isLoopback
+        }
+
+        if let keyPath = runnerKeyFilePath {
+            let raw: String
+            do {
+                raw = try String(contentsOfFile: keyPath, encoding: .utf8)
+            } catch {
+                throw DesktopError.badRequest("failed to read runner key file '\(keyPath)': \(error.localizedDescription)")
+            }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw DesktopError.badRequest("runner key file '\(keyPath)' is empty")
+            }
+            opts.runnerAPIKey = trimmed
+        }
+
+        opts.runnerConfigured = (opts.runnerAPIKey != nil) || isLocalRunnerURL
 
         if let path = tokenFilePath {
             let raw: String
@@ -107,7 +175,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.updateIcon(paused: paused)
             }
         }
-        server = LoopbackHTTPServer(port: options.port, token: options.token, controller: controller)
+        let runner: TaskRunner?
+        if options.runnerConfigured {
+            let cfg = RunnerConfig(
+                endpointURL: options.runnerURL,
+                model: options.runnerModel,
+                apiKey: options.runnerAPIKey
+            )
+            runner = TaskRunner(config: cfg, controller: controller, pauseFlag: pauseFlag)
+        } else {
+            runner = nil
+        }
+        server = LoopbackHTTPServer(port: options.port, token: options.token, controller: controller, taskRunner: runner)
         do {
             try server.start()
         } catch {
@@ -123,6 +202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         server?.stop()
+        controller?.shutdown()
     }
 
     private func setupMenuBar() {

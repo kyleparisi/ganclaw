@@ -75,6 +75,7 @@ func cmdDesktopMCP(ctx context.Context, args []string) error {
 		Screenshot: c.Screenshot,
 		Act:        c.Act,
 		Clipboard:  c.Clipboard,
+		Task:       c.Task,
 	}, version)
 	return s.Run(ctx, &mcp.StdioTransport{})
 }

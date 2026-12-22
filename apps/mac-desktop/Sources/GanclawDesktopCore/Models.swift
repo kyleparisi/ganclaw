@@ -373,6 +373,42 @@ public struct ActionStepDTO: Codable, Equatable, Sendable {
     public var ms: Int?
     public var durationMS: Int?
 
+    public init(
+        action: String,
+        app: String? = nil,
+        ref: String? = nil,
+        x: Double? = nil,
+        y: Double? = nil,
+        toX: Double? = nil,
+        toY: Double? = nil,
+        button: String? = nil,
+        count: Int? = nil,
+        text: String? = nil,
+        key: String? = nil,
+        modifiers: [String]? = nil,
+        dx: Double? = nil,
+        dy: Double? = nil,
+        ms: Int? = nil,
+        durationMS: Int? = nil
+    ) {
+        self.action = action
+        self.app = app
+        self.ref = ref
+        self.x = x
+        self.y = y
+        self.toX = toX
+        self.toY = toY
+        self.button = button
+        self.count = count
+        self.text = text
+        self.key = key
+        self.modifiers = modifiers
+        self.dx = dx
+        self.dy = dy
+        self.ms = ms
+        self.durationMS = durationMS
+    }
+
     enum CodingKeys: String, CodingKey {
         case action, app, ref, x, y
         case toX = "to_x"
@@ -389,6 +425,22 @@ public struct ActRequestDTO: Codable, Equatable, Sendable {
     public var returnScreenshot: Bool?
     public var snapshotApp: String?
     public var screenshotMaxWidth: Int?
+
+    public init(
+        snapshotID: String? = nil,
+        steps: [ActionStepDTO],
+        returnSnapshot: Bool? = nil,
+        returnScreenshot: Bool? = nil,
+        snapshotApp: String? = nil,
+        screenshotMaxWidth: Int? = nil
+    ) {
+        self.snapshotID = snapshotID
+        self.steps = steps
+        self.returnSnapshot = returnSnapshot
+        self.returnScreenshot = returnScreenshot
+        self.snapshotApp = snapshotApp
+        self.screenshotMaxWidth = screenshotMaxWidth
+    }
 
     enum CodingKeys: String, CodingKey {
         case snapshotID = "snapshot_id"
@@ -464,3 +516,101 @@ public struct ErrorResponseDTO: Codable, Equatable, Sendable {
         self.error = error
     }
 }
+
+public struct TaskRequestDTO: Codable, Equatable, Sendable {
+    public var goal: String
+    public var app: String?
+    public var maxSteps: Int?
+    public var useVision: Bool?
+    public var timeoutMS: Int?
+
+    public init(
+        goal: String,
+        app: String? = nil,
+        maxSteps: Int? = nil,
+        useVision: Bool? = nil,
+        timeoutMS: Int? = nil
+    ) {
+        self.goal = goal
+        self.app = app
+        self.maxSteps = maxSteps
+        self.useVision = useVision
+        self.timeoutMS = timeoutMS
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case goal, app
+        case maxSteps = "max_steps"
+        case useVision = "use_vision"
+        case timeoutMS = "timeout_ms"
+    }
+}
+
+public struct TaskStepLogDTO: Codable, Equatable, Sendable {
+    public var iteration: Int
+    public var captureMS: Int
+    public var llmMS: Int
+    public var actMS: Int
+    public var usedVision: Bool
+    public var actions: [String]
+    public var note: String?
+
+    public init(
+        iteration: Int,
+        captureMS: Int,
+        llmMS: Int,
+        actMS: Int,
+        usedVision: Bool,
+        actions: [String],
+        note: String? = nil
+    ) {
+        self.iteration = iteration
+        self.captureMS = captureMS
+        self.llmMS = llmMS
+        self.actMS = actMS
+        self.usedVision = usedVision
+        self.actions = actions
+        self.note = note
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case iteration
+        case captureMS = "capture_ms"
+        case llmMS = "llm_ms"
+        case actMS = "act_ms"
+        case usedVision = "used_vision"
+        case actions, note
+    }
+}
+
+public struct TaskResponseDTO: Codable, Equatable, Sendable {
+    public var done: Bool
+    public var summary: String
+    public var iterations: Int
+    public var totalMS: Int
+    public var model: String
+    public var steps: [TaskStepLogDTO]
+
+    public init(
+        done: Bool,
+        summary: String,
+        iterations: Int,
+        totalMS: Int,
+        model: String,
+        steps: [TaskStepLogDTO]
+    ) {
+        self.done = done
+        self.summary = summary
+        self.iterations = iterations
+        self.totalMS = totalMS
+        self.model = model
+        self.steps = steps
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case done, summary, iterations
+        case totalMS = "total_ms"
+        case model, steps
+    }
+}
+
