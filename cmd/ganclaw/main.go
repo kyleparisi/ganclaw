@@ -54,6 +54,8 @@ func main() {
 		err = cmdUpdateCLIs(ctx, os.Args[2:])
 	case "mcp":
 		err = cmdMCP(ctx, os.Args[2:])
+	case "desktop-mcp":
+		err = cmdDesktopMCP(ctx, os.Args[2:])
 	case "openclaw-compat":
 		err = cmdOpenClawCompat(ctx, os.Args[2:])
 	case "app":
@@ -100,6 +102,7 @@ client (talks to a running gateway over its socket):
   status            provider availability from the gateway
   openclaw-compat   openclaw-style "message send" / "agent" (also when invoked as "openclaw")
   mcp               MCP server with agent tools (started by codex/claude)
+  desktop-mcp       MCP server bridging to a Mac desktop helper over loopback HTTP
   app               pair and manage phones for the app channel: ganclaw app pair --name iphone
 
 other:

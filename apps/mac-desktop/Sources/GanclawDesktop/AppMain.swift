@@ -1,0 +1,239 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+struct LaunchOptions {
+    var port: UInt16 = 9444
+    var token: String?
+    var insecureNoAuth: Bool = false
+    var allowSensitive: Bool = false
+    var showMenuBar: Bool = true
+    var checkPermissionsOnly: Bool = false
+
+    static func parse(args: [String], env: [String: String]) throws -> LaunchOptions {
+        var opts = LaunchOptions()
+        var tokenFilePath: String?
+        if let rawPort = env["GANCLAW_DESKTOP_PORT"], let p = UInt16(rawPort) {
+            opts.port = p
+        }
+        if env["GANCLAW_DESKTOP_ALLOW_SENSITIVE"] == "1" {
+            opts.allowSensitive = true
+        }
+        if let tf = env["GANCLAW_DESKTOP_TOKEN_FILE"], !tf.isEmpty {
+            tokenFilePath = tf
+        } else if let envTok = env["GANCLAW_DESKTOP_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envTok.isEmpty {
+            opts.token = envTok
+        }
+
+        var i = 1
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "--port":
+                guard i + 1 < args.count, let p = UInt16(args[i + 1]) else {
+                    throw DesktopError.badRequest("--port requires a valid port number (1-65535)")
+                }
+                opts.port = p
+                i += 1
+            case "--token-file":
+                guard i + 1 < args.count else {
+                    throw DesktopError.badRequest("--token-file requires a path")
+                }
+                tokenFilePath = args[i + 1]
+                opts.token = nil
+                i += 1
+            case "--insecure-no-auth":
+                opts.insecureNoAuth = true
+            case "--allow-sensitive":
+                opts.allowSensitive = true
+            case "--no-menu-bar":
+                opts.showMenuBar = false
+            case "--check-permissions":
+                opts.checkPermissionsOnly = true
+            default:
+                break
+            }
+            i += 1
+        }
+
+        if opts.checkPermissionsOnly {
+            return opts
+        }
+
+        if let path = tokenFilePath {
+            let raw: String
+            do {
+                raw = try String(contentsOfFile: path, encoding: .utf8)
+            } catch {
+                throw DesktopError.badRequest("failed to read token file '\(path)': \(error.localizedDescription)")
+            }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw DesktopError.badRequest("token file '\(path)' is empty")
+            }
+            opts.token = trimmed
+        }
+
+        if opts.token == nil && !opts.insecureNoAuth {
+            throw DesktopError.badRequest(
+                "bearer token is required (pass --token-file <path>, GANCLAW_DESKTOP_TOKEN_FILE, or explicit --insecure-no-auth)"
+            )
+        }
+        return opts
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let options: LaunchOptions
+    private let pauseFlag = PauseFlag()
+    private var controller: DesktopController!
+    private var server: LoopbackHTTPServer!
+    private var statusItem: NSStatusItem?
+    private var statusLineItem: NSMenuItem?
+    private var pauseItem: NSMenuItem?
+    private var axItem: NSMenuItem?
+    private var srItem: NSMenuItem?
+
+    init(options: LaunchOptions) {
+        self.options = options
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        controller = DesktopController(pauseFlag: pauseFlag, allowSensitive: options.allowSensitive) { [weak self] paused in
+            Task { @MainActor in
+                self?.updateIcon(paused: paused)
+            }
+        }
+        server = LoopbackHTTPServer(port: options.port, token: options.token, controller: controller)
+        do {
+            try server.start()
+        } catch {
+            fputs("ganclaw-desktop: failed to start HTTP server: \(error.localizedDescription)\n", stderr)
+            NSApp.terminate(nil)
+            return
+        }
+
+        if options.showMenuBar {
+            setupMenuBar()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        server?.stop()
+    }
+
+    private func setupMenuBar() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = item
+        updateIcon(paused: false)
+
+        let menu = NSMenu()
+        menu.delegate = self
+
+        let header = NSMenuItem(title: "Ganclaw Desktop (127.0.0.1:\(options.port))", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        statusLineItem = header
+
+        let pause = NSMenuItem(title: "Pause Desktop Control", action: #selector(togglePause), keyEquivalent: "p")
+        pause.target = self
+        menu.addItem(pause)
+        pauseItem = pause
+
+        menu.addItem(.separator())
+
+        let ax = NSMenuItem(title: "Accessibility: Checking…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
+        ax.target = self
+        menu.addItem(ax)
+        axItem = ax
+
+        let sr = NSMenuItem(title: "Screen Recording: Checking…", action: #selector(openScreenRecordingSettings), keyEquivalent: "")
+        sr.target = self
+        menu.addItem(sr)
+        srItem = sr
+
+        menu.addItem(.separator())
+
+        let quit = NSMenuItem(title: "Quit Ganclaw Desktop", action: #selector(quitApp), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+
+        item.menu = menu
+        refreshMenuState(paused: false)
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        refreshMenuState(paused: pauseFlag.isPaused())
+    }
+
+    private func updateIcon(paused: Bool) {
+        guard let button = statusItem?.button else { return }
+        let symbolName = paused ? "pause.circle" : "desktopcomputer"
+        let desc = paused ? "Ganclaw Desktop (Paused)" : "Ganclaw Desktop (Active)"
+        button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: desc)
+        button.image?.isTemplate = true
+    }
+
+    private func refreshMenuState(paused: Bool) {
+        let axOK = AXIsProcessTrusted()
+        let srOK = CGPreflightScreenCaptureAccess()
+        statusLineItem?.title = paused
+            ? "Paused (127.0.0.1:\(options.port))"
+            : "Active on 127.0.0.1:\(options.port)"
+        pauseItem?.title = paused ? "Resume Desktop Control" : "Pause Desktop Control"
+        axItem?.title = axOK ? "Accessibility: Granted" : "Accessibility: Missing (Open Settings…)"
+        srItem?.title = srOK ? "Screen Recording: Granted" : "Screen Recording: Missing (Open Settings…)"
+        updateIcon(paused: paused)
+    }
+
+    @objc private func togglePause() {
+        let paused = controller.togglePaused()
+        refreshMenuState(paused: paused)
+    }
+
+    @objc private func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func openScreenRecordingSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
+    }
+}
+
+@main
+struct GanclawDesktopMain {
+    static func main() {
+        let opts: LaunchOptions
+        do {
+            opts = try LaunchOptions.parse(args: CommandLine.arguments, env: ProcessInfo.processInfo.environment)
+        } catch {
+            fputs("ganclaw-desktop: \(error.localizedDescription)\n", stderr)
+            exit(2)
+        }
+        if opts.checkPermissionsOnly {
+            let ax = AXIsProcessTrusted()
+            let sr = CGPreflightScreenCaptureAccess()
+            print("accessibility=\(ax) screen_recording=\(sr)")
+            exit((ax && sr) ? 0 : 1)
+        }
+
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = AppDelegate(options: opts)
+        app.delegate = delegate
+        withExtendedLifetime(delegate) {
+            app.run()
+        }
+    }
+}

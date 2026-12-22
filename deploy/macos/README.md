@@ -99,7 +99,43 @@ it); `~/Library/Logs/ganclaw/tunnel.log` then shows
 launch agents run in the logged-in user's session; keep the Mac awake for
 unattended work.
 
-Desktop control additionally needs a Mac automation helper with the necessary
-macOS permissions. This script does not install one. Once selected, its local
-port can be added as another `-R` forward on the same connection, with a matching
-`permitlisten` restriction and server firewall rule.
+## Add native macOS desktop control to the same tunnel
+
+Pass a fourth argument to build, start, and forward `GanclawDesktop.app`
+(the native Swift Accessibility + ScreenCaptureKit + CGEvent helper in
+`apps/mac-desktop/`) alongside Chrome and SSH:
+
+```sh
+./setup-mac.sh ganclaw-user@your-server 9223 2223 9444
+```
+
+(Pass `none` as the third argument if you want desktop control without SSH.)
+
+1. Replace the server's `authorized_keys` line with the printed line, which
+   adds `permitlisten="127.0.0.1:9444"`.
+2. Firewall port `9444` to the ganclaw service user in `/etc/ufw/before.rules`
+   (same rule as port `9223`, replacing `9223` with `9444`), then `sudo ufw reload`.
+3. On the Mac, grant permissions to
+   `~/Library/Application Support/ganclaw/GanclawDesktop.app` (you can also use
+   the Ganclaw Desktop menu bar icon to check status, jump to each pane, or
+   pause/resume control at any time):
+   - **System Settings > Privacy & Security > Accessibility**
+   - **System Settings > Privacy & Security > Screen & System Audio Recording**
+4. Copy the generated bearer token from
+   `~/Library/Application Support/ganclaw/desktop.token` to the server (e.g.
+   `/etc/ganclaw/desktop.token`, owned by the ganclaw service user, mode `0600`;
+   never put tokens inside `ganclaw.toml`).
+5. Add the MCP server to `ganclaw.toml`:
+
+   ```toml
+   [[mcp_servers]]
+   name = "desktop"
+   command = "/usr/local/lib/ganclaw/ganclaw"
+   args = ["desktop-mcp", "-url", "http://127.0.0.1:9444", "-token-file", "/etc/ganclaw/desktop.token"]
+   description = "Native macOS desktop automation (Accessibility tree, ScreenCaptureKit screenshots, batched clicks/typing). Offline when the Mac is off."
+   ```
+
+By default `GanclawDesktop.app` binds only to `127.0.0.1`, requires the bearer
+token on all action/capture endpoints, blocks capture and typing when password
+managers or secure password fields (`AXSecureTextField`) are focused, and can
+be paused with one click from the menu bar.

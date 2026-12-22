@@ -4,27 +4,32 @@
 #     profile with remote debugging on 127.0.0.1:9333 (Chrome refuses remote
 #     debugging on your everyday profile)
 #   - one SSH reverse tunnel so the server reaches it on
-#     127.0.0.1:<remote_port> (default 9223), and optionally the Mac's SSH
-#     login on 127.0.0.1:<remote_ssh_port>
-# Both run as launchd agents and restart automatically.
+#     127.0.0.1:<remote_port> (default 9223), and optionally:
+#       - the Mac's SSH login on 127.0.0.1:<remote_ssh_port>
+#       - the GanclawDesktop native UI helper on 127.0.0.1:<remote_desktop_port>
+# All run as launchd agents and restart automatically.
 #
-# Usage: ./setup-mac.sh user@ganclaw-server [remote_port] [remote_ssh_port|none]
-# Ports given on an earlier run are remembered; pass "none" to drop the SSH
+# Usage: ./setup-mac.sh user@ganclaw-server [remote_port] [remote_ssh_port|none] [remote_desktop_port|none]
+# Ports given on an earlier run are remembered; pass "none" to drop an optional
 # forward. The script prints an authorized_keys line for the server and starts
-# the tunnel once you have added it. Then log in to the sites your agents
-# need in the Chrome window that opens.
+# the tunnel once you have added it. Then log in to the sites your agents need
+# in the Chrome window that opens.
 set -euo pipefail
 
-SERVER="${1:?usage: $0 user@server [remote_port] [remote_ssh_port|none]}"
+SERVER="${1:?usage: $0 user@server [remote_port] [remote_ssh_port|none] [remote_desktop_port|none]}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 STATE="$HOME/Library/Application Support/ganclaw"
 CONF="$STATE/tunnel.conf"
-REMOTE_PORT="" REMOTE_SSH_PORT=""
+REMOTE_PORT="" REMOTE_SSH_PORT="" REMOTE_DESKTOP_PORT=""
 # shellcheck source=/dev/null
 [ -f "$CONF" ] && . "$CONF"
 REMOTE_PORT="${2:-${REMOTE_PORT:-9223}}"
 # Optional: carry Mac Remote Login over the same SSH connection.
 REMOTE_SSH_PORT="${3:-$REMOTE_SSH_PORT}"
 [ "$REMOTE_SSH_PORT" = none ] && REMOTE_SSH_PORT=""
+# Optional: carry GanclawDesktop native macOS UI helper over the same SSH connection.
+REMOTE_DESKTOP_PORT="${4:-$REMOTE_DESKTOP_PORT}"
+[ "$REMOTE_DESKTOP_PORT" = none ] && REMOTE_DESKTOP_PORT=""
 
 valid_port() { [[ $1 =~ ^[1-9][0-9]{3,4}$ ]] && (( $1 <= 65535 )); }
 valid_port "$REMOTE_PORT" || { echo "remote_port must be between 1024 and 65535" >&2; exit 1; }
@@ -41,6 +46,24 @@ fi
 # Not Chrome's usual 9222: other tools (or another Chrome) often hold it, and
 # Chrome then silently listens on [::1] instead of 127.0.0.1.
 LOCAL_PORT="${GANCLAW_CHROME_PORT:-9333}"
+LOCAL_DESKTOP_PORT="${GANCLAW_DESKTOP_PORT:-9444}"
+DESKTOP_FORWARD_XML=""
+DESKTOP_PERMIT_LISTEN=""
+if [ -n "$REMOTE_DESKTOP_PORT" ]; then
+  if ! valid_port "$REMOTE_DESKTOP_PORT" \
+     || [ "$REMOTE_DESKTOP_PORT" = "$REMOTE_PORT" ] \
+     || [ "$REMOTE_DESKTOP_PORT" = "$REMOTE_SSH_PORT" ]; then
+    echo "remote_desktop_port must be a distinct port between 1024 and 65535" >&2
+    exit 1
+  fi
+  if ! valid_port "$LOCAL_DESKTOP_PORT" || [ "$LOCAL_DESKTOP_PORT" = "$LOCAL_PORT" ]; then
+    echo "GANCLAW_DESKTOP_PORT must be a distinct port between 1024 and 65535" >&2
+    exit 1
+  fi
+  DESKTOP_FORWARD_XML="<string>-R</string><string>127.0.0.1:$REMOTE_DESKTOP_PORT:127.0.0.1:$LOCAL_DESKTOP_PORT</string>"
+  DESKTOP_PERMIT_LISTEN=",permitlisten=\"127.0.0.1:$REMOTE_DESKTOP_PORT\""
+fi
+
 CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 PROFILE="$HOME/Library/Application Support/ganclaw-agent-chrome"
 # launchd jobs may be denied access to ~/.ssh by macOS privacy controls
@@ -48,12 +71,42 @@ PROFILE="$HOME/Library/Application Support/ganclaw-agent-chrome"
 # known_hosts live under Application Support instead (STATE, above).
 KEY="$STATE/tunnel_key"
 KNOWN_HOSTS="$STATE/known_hosts"
+DESKTOP_APP="$STATE/GanclawDesktop.app"
+DESKTOP_BIN="$DESKTOP_APP/Contents/MacOS/GanclawDesktop"
+DESKTOP_TOKEN="$STATE/desktop.token"
 AGENTS="$HOME/Library/LaunchAgents"
 LOGS="$HOME/Library/Logs/ganclaw"
 
 [ -x "$CHROME" ] || { echo "Google Chrome not found at $CHROME" >&2; exit 1; }
 mkdir -p "$PROFILE" "$AGENTS" "$LOGS" "$STATE"
 chmod 700 "$STATE"
+
+# Build GanclawDesktop.app before touching tunnel plists or tunnel.conf so a
+# missing Swift toolchain or build failure never leaves a half-configured setup.
+if [ -n "$REMOTE_DESKTOP_PORT" ]; then
+  DESKTOP_SRC_DIR="$SCRIPT_DIR/../../apps/mac-desktop"
+  DESKTOP_BUILD="$DESKTOP_SRC_DIR/build-app.sh"
+  needs_desktop_build=0
+  if [ "${GANCLAW_REBUILD_DESKTOP:-0}" = "1" ] || [ ! -x "$DESKTOP_BIN" ]; then
+    needs_desktop_build=1
+  elif [ -d "$DESKTOP_SRC_DIR/Sources" ] && [ -n "$(find "$DESKTOP_SRC_DIR/Sources" "$DESKTOP_SRC_DIR/Package.swift" -newer "$DESKTOP_BIN" -print -quit 2>/dev/null)" ]; then
+    needs_desktop_build=1
+  fi
+  if [ "$needs_desktop_build" = "1" ] && [ -x "$DESKTOP_BUILD" ]; then
+    # Stop any running helper before replacing the signed app bundle.
+    launchctl bootout "gui/$UID/dev.ganclaw.desktop" 2>/dev/null || true
+    for _ in $(seq 1 40); do
+      launchctl print "gui/$UID/dev.ganclaw.desktop" >/dev/null 2>&1 || break
+      sleep 0.5
+    done
+    "$DESKTOP_BUILD" "$STATE"
+  fi
+  if [ ! -x "$DESKTOP_BIN" ]; then
+    echo "GanclawDesktop.app not found at $DESKTOP_APP. Run apps/mac-desktop/build-app.sh first." >&2
+    exit 1
+  fi
+fi
+
 # Keep the key from an earlier run (under its older names) so the server's
 # authorized_keys still matches.
 for old in "$STATE/chrome_tunnel_key" "$HOME/.ssh/ganclaw_chrome_tunnel"; do
@@ -63,7 +116,8 @@ for old in "$STATE/chrome_tunnel_key" "$HOME/.ssh/ganclaw_chrome_tunnel"; do
 done
 [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N "" -C "ganclaw-tunnel" -f "$KEY"
 chmod 600 "$KEY"
-printf 'REMOTE_PORT=%s\nREMOTE_SSH_PORT=%s\n' "$REMOTE_PORT" "$REMOTE_SSH_PORT" > "$CONF"
+printf 'REMOTE_PORT=%s\nREMOTE_SSH_PORT=%s\nREMOTE_DESKTOP_PORT=%s\n' \
+  "$REMOTE_PORT" "$REMOTE_SSH_PORT" "$REMOTE_DESKTOP_PORT" > "$CONF"
 
 cat > "$AGENTS/dev.ganclaw.agent-chrome.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -107,6 +161,7 @@ cat > "$AGENTS/dev.ganclaw.tunnel.plist" <<EOF
     <string>-o</string><string>UserKnownHostsFile=$KNOWN_HOSTS</string>
     <string>-R</string><string>127.0.0.1:$REMOTE_PORT:127.0.0.1:$LOCAL_PORT</string>
     $SSH_FORWARD_XML
+    $DESKTOP_FORWARD_XML
     <string>$SERVER</string>
   </array>
   <key>RunAtLoad</key><true/>
@@ -145,13 +200,55 @@ start_agent() {
 
 start_agent dev.ganclaw.agent-chrome
 
+if [ -n "$REMOTE_DESKTOP_PORT" ]; then
+  if [ ! -f "$DESKTOP_TOKEN" ]; then
+    (umask 077 && openssl rand -hex 32 > "$DESKTOP_TOKEN")
+  fi
+  chmod 600 "$DESKTOP_TOKEN"
+
+  launchctl bootout "gui/$UID/dev.ganclaw.desktop" 2>/dev/null || true
+  for _ in $(seq 1 40); do
+    launchctl print "gui/$UID/dev.ganclaw.desktop" >/dev/null 2>&1 || break
+    sleep 0.5
+  done
+  if nc -z 127.0.0.1 "$LOCAL_DESKTOP_PORT" 2>/dev/null || nc -z ::1 "$LOCAL_DESKTOP_PORT" 2>/dev/null; then
+    echo "Port $LOCAL_DESKTOP_PORT is already in use on this Mac (see: sudo lsof -nP -iTCP:$LOCAL_DESKTOP_PORT -sTCP:LISTEN)." >&2
+    echo "Pick another with GANCLAW_DESKTOP_PORT=<port> $0 $*" >&2
+    exit 1
+  fi
+
+  cat > "$AGENTS/dev.ganclaw.desktop.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.ganclaw.desktop</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$DESKTOP_BIN</string>
+    <string>--port</string><string>$LOCAL_DESKTOP_PORT</string>
+    <string>--token-file</string><string>$DESKTOP_TOKEN</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>15</integer>
+  <key>StandardErrorPath</key><string>$LOGS/desktop.log</string>
+</dict>
+</plist>
+EOF
+  start_agent dev.ganclaw.desktop
+else
+  launchctl bootout "gui/$UID/dev.ganclaw.desktop" 2>/dev/null || true
+  rm -f "$AGENTS/dev.ganclaw.desktop.plist"
+fi
+
 cat <<EOF
 
 On the server, put this line in the ssh user's ~/.ssh/authorized_keys,
 replacing any earlier ganclaw tunnel line. It allows only these
 reverse forwards, no shell:
 
-restrict,port-forwarding,permitlisten="127.0.0.1:$REMOTE_PORT"$SSH_PERMIT_LISTEN,command="/bin/false" $(cat "$KEY.pub")
+restrict,port-forwarding,permitlisten="127.0.0.1:$REMOTE_PORT"$SSH_PERMIT_LISTEN$DESKTOP_PERMIT_LISTEN,command="/bin/false" $(cat "$KEY.pub")
 
 EOF
 # The tunnel exits if the server refuses any forward, so start it only once
@@ -182,5 +279,22 @@ service user like the Chrome port (see README.md).
 2. Install a separate server-to-Mac SSH key, then from the server run:
 
    ssh -p $REMOTE_SSH_PORT <mac-user>@127.0.0.1
+EOF
+fi
+
+if [ -n "$REMOTE_DESKTOP_PORT" ]; then
+  cat <<EOF
+
+GanclawDesktop is running (launchd: dev.ganclaw.desktop; local port
+$LOCAL_DESKTOP_PORT -> server port $REMOTE_DESKTOP_PORT).
+
+1. Grant macOS permissions to $DESKTOP_APP (or click the Ganclaw Desktop
+   menu bar icon to open each pane):
+   - System Settings > Privacy & Security > Accessibility
+   - System Settings > Privacy & Security > Screen & System Audio Recording
+2. Firewall server port $REMOTE_DESKTOP_PORT to the ganclaw service user (see README.md).
+3. Copy $DESKTOP_TOKEN to the server (e.g. /etc/ganclaw/desktop.token,
+   owned by the ganclaw user, mode 0600) and add an [[mcp_servers]] entry calling:
+   /usr/local/lib/ganclaw/ganclaw desktop-mcp -url http://127.0.0.1:$REMOTE_DESKTOP_PORT -token-file /etc/ganclaw/desktop.token
 EOF
 fi
