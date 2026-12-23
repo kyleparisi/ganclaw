@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import Darwin
 import Foundation
 import GanclawDesktopCore
 
@@ -15,6 +16,9 @@ struct LaunchOptions {
     var runnerURL: URL = RunnerConfig.defaultEndpoint
     var runnerModel: String = RunnerConfig.defaultModel
     var liveModel: String = GeminiLiveProtocol.defaultModel
+    var runnerBackend: String = "auto" // auto | codex | http
+    var codexBin: String?
+    var codexModel: String?
     var runnerAPIKey: String?
     var runnerConfigured: Bool = false
 
@@ -42,6 +46,15 @@ struct LaunchOptions {
         }
         if let lm = env["GANCLAW_LIVE_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines), !lm.isEmpty {
             opts.liveModel = lm
+        }
+        if let rb = env["GANCLAW_RUNNER_BACKEND"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rb.isEmpty {
+            opts.runnerBackend = rb
+        }
+        if let cb = env["GANCLAW_CODEX_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines), !cb.isEmpty {
+            opts.codexBin = cb
+        }
+        if let cm = env["GANCLAW_CODEX_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines), !cm.isEmpty {
+            opts.codexModel = cm
         }
         if let kf = env["GANCLAW_RUNNER_KEY_FILE"], !kf.isEmpty {
             runnerKeyFilePath = kf
@@ -92,6 +105,28 @@ struct LaunchOptions {
                 }
                 opts.liveModel = m
                 i += 1
+            case "--runner-backend":
+                guard i + 1 < args.count else {
+                    throw DesktopError.badRequest("--runner-backend requires auto, codex, or http")
+                }
+                opts.runnerBackend = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                i += 1
+            case "--codex-bin":
+                guard i + 1 < args.count else {
+                    throw DesktopError.badRequest("--codex-bin requires a path")
+                }
+                opts.codexBin = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                i += 1
+            case "--codex-model":
+                guard i + 1 < args.count else {
+                    throw DesktopError.badRequest("--codex-model requires a model name")
+                }
+                let m = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !m.isEmpty else {
+                    throw DesktopError.badRequest("--codex-model must not be empty")
+                }
+                opts.codexModel = m
+                i += 1
             case "--runner-key-file":
                 guard i + 1 < args.count else {
                     throw DesktopError.badRequest("--runner-key-file requires a path")
@@ -128,6 +163,10 @@ struct LaunchOptions {
             }
             opts.runnerURL = validated.url
             isLocalRunnerURL = validated.isLoopback
+        }
+
+        guard ["auto", "codex", "http"].contains(opts.runnerBackend) else {
+            throw DesktopError.badRequest("invalid --runner-backend '\(opts.runnerBackend)': want auto, codex, or http")
         }
 
         if let keyPath = runnerKeyFilePath {
@@ -174,6 +213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let options: LaunchOptions
     private let pauseFlag = PauseFlag()
     private var controller: DesktopController!
+    private var taskRunner: (any DesktopTaskExecuting)?
     private var server: LoopbackHTTPServer!
     private var quickBar: QuickBarController?
     private var hotkey: GlobalHotkey?
@@ -194,21 +234,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Task { @MainActor in
                 if paused {
                     self?.quickBar?.stopAllForPauseOrShutdown()
+                    if let runner = self?.taskRunner {
+                        Task { await runner.abortForPause() }
+                    }
                 }
                 self?.updateIcon(paused: paused)
             }
         }
-        let runner: TaskRunner?
-        if options.runnerConfigured {
-            let cfg = RunnerConfig(
-                endpointURL: options.runnerURL,
-                model: options.runnerModel,
-                apiKey: options.runnerAPIKey
-            )
-            runner = TaskRunner(config: cfg, controller: controller, pauseFlag: pauseFlag)
-        } else {
-            runner = nil
+
+        let resolvedCodexPath = CodexBinaryLocator.locate(explicitPath: options.codexBin)
+        let runner: (any DesktopTaskExecuting)?
+        let backendLabel: String
+        switch options.runnerBackend {
+        case "codex":
+            if let path = resolvedCodexPath {
+                runner = CodexRunner(
+                    codexPath: path,
+                    preferredModel: options.codexModel,
+                    controller: controller,
+                    pauseFlag: pauseFlag
+                )
+                backendLabel = "ChatGPT (Codex)"
+                fputs("ganclaw-desktop: using local Codex backend at \(path)\n", stderr)
+            } else {
+                runner = nil
+                backendLabel = "Codex not found"
+                fputs("ganclaw-desktop: --runner-backend codex requested but codex binary not found\n", stderr)
+            }
+        case "http":
+            if options.runnerConfigured {
+                let cfg = RunnerConfig(
+                    endpointURL: options.runnerURL,
+                    model: options.runnerModel,
+                    apiKey: options.runnerAPIKey
+                )
+                runner = TaskRunner(config: cfg, controller: controller, pauseFlag: pauseFlag)
+                backendLabel = options.runnerModel
+            } else {
+                runner = nil
+                backendLabel = ""
+            }
+        default: // "auto": prefer HTTP if explicitly configured (key or loopback URL), else auto-use local ChatGPT Codex!
+            if options.runnerConfigured {
+                let cfg = RunnerConfig(
+                    endpointURL: options.runnerURL,
+                    model: options.runnerModel,
+                    apiKey: options.runnerAPIKey
+                )
+                runner = TaskRunner(config: cfg, controller: controller, pauseFlag: pauseFlag)
+                backendLabel = options.runnerModel
+            } else if let path = resolvedCodexPath {
+                runner = CodexRunner(
+                    codexPath: path,
+                    preferredModel: options.codexModel,
+                    controller: controller,
+                    pauseFlag: pauseFlag
+                )
+                backendLabel = "ChatGPT (Codex)"
+                fputs("ganclaw-desktop: auto-enabled local Codex backend at \(path)\n", stderr)
+            } else {
+                runner = nil
+                backendLabel = ""
+            }
         }
+        self.taskRunner = runner
+
         server = LoopbackHTTPServer(port: options.port, token: options.token, controller: controller, taskRunner: runner)
         do {
             try server.start()
@@ -229,7 +319,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 taskRunner: runner,
                 pauseFlag: pauseFlag,
                 geminiAPIKey: liveKey,
-                liveModel: options.liveModel
+                liveModel: options.liveModel,
+                backendLabel: backendLabel
             ) { [weak self] live in
                 guard let self else { return }
                 self.isLiveActive = live
@@ -250,6 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         hotkey?.unregister()
         quickBar?.stopAllForPauseOrShutdown()
+        taskRunner?.terminateSync()
         server?.stop()
         controller?.shutdown()
     }
@@ -361,6 +453,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 @main
 struct GanclawDesktopMain {
     static func main() {
+        // Ignore SIGPIPE so writing to a dead child pipe returns EPIPE instead of terminating the app.
+        signal(SIGPIPE, SIG_IGN)
         let opts: LaunchOptions
         do {
             opts = try LaunchOptions.parse(args: CommandLine.arguments, env: ProcessInfo.processInfo.environment)
