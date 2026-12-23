@@ -284,9 +284,13 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(s2?.scrollDirection, .down)
         XCTAssertNil(FastCommandRouter.parse("a little more", lastScroll: nil))
 
-        // Open app resolves aliases and rejects multi-clause instructions.
+        // Open app resolves aliases, strips "the ... app/application", and rejects multi-clause instructions.
         let open1 = FastCommandRouter.parse("open chrome")
         XCTAssertEqual(open1?.command, .openApp(name: "Google Chrome", summary: "Opened Google Chrome"))
+        let open2 = FastCommandRouter.parse("open the mail app")
+        XCTAssertEqual(open2?.command, .openApp(name: "Mail", summary: "Opened Mail"))
+        let open3 = FastCommandRouter.parse("open the Chrome application")
+        XCTAssertEqual(open3?.command, .openApp(name: "Google Chrome", summary: "Opened Google Chrome"))
         XCTAssertNil(FastCommandRouter.parse("open chrome and search for weather"))
 
         // Shortcuts and chords.

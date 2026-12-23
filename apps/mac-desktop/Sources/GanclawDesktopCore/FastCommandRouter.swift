@@ -320,12 +320,22 @@ public enum FastCommandRouter {
         let prefixes = ["open ", "switch to ", "focus ", "go to ", "launch ", "show "]
         for p in prefixes {
             if lower.hasPrefix(p) {
-                let candidate = String(strippedRaw.dropFirst(p.count))
+                var candidate = String(strippedRaw.dropFirst(p.count))
                     .trimmingCharacters(in: CharacterSet(charactersIn: ".!?\"' "))
-                let candLower = candidate.lowercased()
+                var candLower = candidate.lowercased()
                 // Reject multi-step clauses like "open Chrome and search for cats"
                 if candLower.contains(" and ") || candLower.contains(" then ") || candLower.contains(" to ") {
                     return nil
+                }
+                if candLower.hasPrefix("the ") {
+                    candidate = String(candidate.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                    candLower = candidate.lowercased()
+                }
+                for suffix in [" application", " app"] {
+                    if candLower.hasSuffix(suffix) && candidate.count > suffix.count {
+                        candidate = String(candidate.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+                        candLower = candidate.lowercased()
+                    }
                 }
                 guard !candidate.isEmpty, candidate.count <= 48 else { return nil }
                 // Only fast-route "go to" / "show" for known app aliases so "go to settings page"
