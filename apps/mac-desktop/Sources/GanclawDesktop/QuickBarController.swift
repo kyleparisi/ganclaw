@@ -186,7 +186,10 @@ final class QuickBarController: NSObject, NSWindowDelegate {
                     return
                 }
 
-                // Tier 2: fast runner (local ChatGPT Codex subscription or HTTP endpoint)
+                // Tier 2: fast runner (local ChatGPT Codex subscription or HTTP endpoint).
+                // Do not lock `app` to prevAppName here: QuickBar is user-initiated and should
+                // allow cross-app commands like "open Mail and check unread messages" (the
+                // previous app was already restored above for the initial screenshot).
                 guard let runner = self.taskRunner else {
                     self.model.statusLine = "Install ChatGPT/Codex or add runner.key for open-ended tasks (scroll/open/click/type work offline)"
                     self.model.isError = true
@@ -194,7 +197,7 @@ final class QuickBarController: NSObject, NSWindowDelegate {
                     return
                 }
 
-                let res = try await runner.runWithProgress(TaskRequestDTO(goal: text, app: prevAppName)) { [weak self] progress in
+                let res = try await runner.runWithProgress(TaskRequestDTO(goal: text)) { [weak self] progress in
                     Task { @MainActor [weak self] in
                         guard let self, self.model.isRunningCommand else { return }
                         self.model.statusLine = progress
