@@ -421,4 +421,115 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(d1, d2)
         XCTAssertNotEqual(d1, d3)
     }
+
+    func testCodexProtocolLocatorModelSelectionEnvSanitizationAndToolParsing() throws {
+        // Binary locator prefers explicit path, falls back to bundled ChatGPT.app CodexCLI.
+        let bundled = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+        let found = CodexBinaryLocator.locate(
+            explicitPath: nil,
+            homeDir: "/Users/test",
+            envPath: "/usr/bin",
+            isExecutable: { $0 == bundled }
+        )
+        XCTAssertEqual(found, bundled)
+
+        let explicit = CodexBinaryLocator.locate(
+            explicitPath: "/custom/bin/codex",
+            homeDir: "/Users/test",
+            envPath: "",
+            isExecutable: { $0 == "/custom/bin/codex" || $0 == bundled }
+        )
+        XCTAssertEqual(explicit, "/custom/bin/codex")
+
+        // Missing explicit path must return nil instead of silently falling back.
+        let missingExplicit = CodexBinaryLocator.locate(
+            explicitPath: "/nonexistent/codex",
+            homeDir: "/Users/test",
+            envPath: "",
+            isExecutable: { $0 == bundled }
+        )
+        XCTAssertNil(missingExplicit)
+
+        // Relative PATH entries (like ".") must never be searched.
+        let candidates = CodexBinaryLocator.candidatePaths(homeDir: "/Users/test", envPath: ".:relative/dir:/opt/custom/bin")
+        XCTAssertFalse(candidates.contains("./codex"))
+        XCTAssertFalse(candidates.contains("relative/dir/codex"))
+        XCTAssertTrue(candidates.contains("/opt/custom/bin/codex"))
+
+        // Child env allowlist strips API keys, base URL overrides, and cloud secrets.
+        let cleanEnv = CodexProtocol.sanitizedChildEnvironment(from: [
+            "PATH": "/usr/bin",
+            "HOME": "/Users/test",
+            "OPENAI_API_KEY": "sk-secret",
+            "OPENAI_BASE_URL": "https://evil.example",
+            "AWS_SECRET_ACCESS_KEY": "aws-secret",
+            "GEMINI_API_KEY": "gm-secret",
+            "GANCLAW_DESKTOP_TOKEN": "tok-secret",
+            "GANCLAW_RUNNER_KEY_FILE": "/tmp/key",
+        ])
+        XCTAssertEqual(cleanEnv["PATH"], "/usr/bin")
+        XCTAssertEqual(cleanEnv["HOME"], "/Users/test")
+        XCTAssertNil(cleanEnv["OPENAI_API_KEY"])
+        XCTAssertNil(cleanEnv["OPENAI_BASE_URL"])
+        XCTAssertNil(cleanEnv["AWS_SECRET_ACCESS_KEY"])
+        XCTAssertNil(cleanEnv["GEMINI_API_KEY"])
+        XCTAssertNil(cleanEnv["GANCLAW_DESKTOP_TOKEN"])
+        XCTAssertNil(cleanEnv["GANCLAW_RUNNER_KEY_FILE"])
+
+        // Fail-closed item/started filter blocks shell/file/MCP/web items.
+        XCTAssertTrue(CodexProtocol.isAllowedStartedItemType("agentMessage"))
+        XCTAssertTrue(CodexProtocol.isAllowedStartedItemType("dynamicToolCall"))
+        XCTAssertFalse(CodexProtocol.isAllowedStartedItemType("commandExecution"))
+        XCTAssertFalse(CodexProtocol.isAllowedStartedItemType("mcpToolCall"))
+        XCTAssertFalse(CodexProtocol.isAllowedStartedItemType("fileChange"))
+
+        // Model selection picks default vision model and detects priority tier.
+        let modelResult: [String: Any] = [
+            "data": [
+                ["id": "text-only", "inputModalities": ["text"], "isDefault": true, "hidden": false],
+                ["id": "gpt-6.3-astra", "inputModalities": ["text", "image", "audio"], "isDefault": true, "hidden": false, "serviceTiers": ["priority"]],
+                ["id": "gpt-6.1-terra", "inputModalities": ["text", "image"], "isDefault": false, "hidden": false, "serviceTiers": [["id": "priority"]]],
+            ],
+        ]
+        let parsed = CodexProtocol.parseModelList(from: modelResult)
+        XCTAssertEqual(parsed.count, 3)
+        let def = CodexProtocol.selectModel(from: parsed)
+        XCTAssertEqual(def?.id, "gpt-6.3-astra")
+        XCTAssertEqual(def?.supportsPriority, true)
+        let pref = CodexProtocol.selectModel(from: parsed, preferred: "gpt-6.1-terra")
+        XCTAssertEqual(pref?.id, "gpt-6.1-terra")
+        XCTAssertEqual(pref?.supportsPriority, true)
+
+        // Tool call parsing validates tool name, non-empty steps, drag coords, and max steps.
+        let good = CodexProtocol.parseToolCall(params: [
+            "tool": "desktop",
+            "arguments": ["steps": [
+                ["action": "click", "label": "Send", "x": 500, "y": 500],
+                ["action": "drag", "x": 100, "y": 100, "to_x": 300, "to_y": 300],
+            ]],
+        ])
+        XCTAssertNil(good.error)
+        XCTAssertEqual(good.steps.count, 2)
+        XCTAssertEqual(good.steps[0].label, "Send")
+        XCTAssertEqual(good.steps[1].toX, 300)
+        XCTAssertEqual(good.steps[1].toY, 300)
+
+        let toolResp = CodexProtocol.buildToolResultResponse(id: 7, success: true, text: "Clicked", imageDataURL: "data:image/jpeg;base64,AA==")
+        let respResult = try XCTUnwrap(toolResp["result"] as? [String: Any])
+        XCTAssertEqual(respResult["success"] as? Bool, true)
+        let respItems = try XCTUnwrap(respResult["contentItems"] as? [[String: Any]])
+        XCTAssertEqual(respItems.count, 2)
+
+        let wrongTool = CodexProtocol.parseToolCall(params: ["tool": "shell", "arguments": [:]])
+        XCTAssertNotNil(wrongTool.error)
+
+        let emptySteps = CodexProtocol.parseToolCall(params: ["tool": "desktop", "arguments": ["steps": []]])
+        XCTAssertNotNil(emptySteps.error)
+
+        let tooMany = CodexProtocol.parseToolCall(params: [
+            "tool": "desktop",
+            "arguments": ["steps": Array(repeating: ["action": "wait", "ms": 10], count: CodexProtocol.maxStepsPerCall + 1)],
+        ])
+        XCTAssertNotNil(tooMany.error)
+    }
 }

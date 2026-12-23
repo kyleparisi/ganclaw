@@ -34,10 +34,11 @@ final class QuickBarModel: ObservableObject {
 @MainActor
 final class QuickBarController: NSObject, NSWindowDelegate {
     private let controller: DesktopController
-    private let taskRunner: TaskRunner?
+    private let taskRunner: (any DesktopTaskExecuting)?
     private let pauseFlag: PauseFlag
     private let geminiAPIKey: String?
     private let liveModel: String
+    private let backendLabel: String
     private let onLiveStateChanged: ((Bool) -> Void)?
 
     private let model = QuickBarModel()
@@ -49,10 +50,11 @@ final class QuickBarController: NSObject, NSWindowDelegate {
 
     init(
         controller: DesktopController,
-        taskRunner: TaskRunner?,
+        taskRunner: (any DesktopTaskExecuting)?,
         pauseFlag: PauseFlag,
         geminiAPIKey: String?,
         liveModel: String,
+        backendLabel: String = "Local",
         onLiveStateChanged: ((Bool) -> Void)? = nil
     ) {
         self.controller = controller
@@ -60,8 +62,12 @@ final class QuickBarController: NSObject, NSWindowDelegate {
         self.pauseFlag = pauseFlag
         self.geminiAPIKey = geminiAPIKey
         self.liveModel = liveModel
+        self.backendLabel = backendLabel
         self.onLiveStateChanged = onLiveStateChanged
         super.init()
+        self.model.statusLine = backendLabel.isEmpty
+            ? "⌥Space · Tier 0 local commands & Vision OCR"
+            : "⌥Space · Tier 0 OCR + \(backendLabel)"
     }
 
     func toggle() {
@@ -180,15 +186,20 @@ final class QuickBarController: NSObject, NSWindowDelegate {
                     return
                 }
 
-                // Tier 2: fast REST TaskRunner (Gemini Flash-Lite / custom OpenAI-compatible)
+                // Tier 2: fast runner (local ChatGPT Codex subscription or HTTP endpoint)
                 guard let runner = self.taskRunner else {
-                    self.model.statusLine = "Needs runner.key for open-ended tasks (scroll/open/click/type work offline)"
+                    self.model.statusLine = "Install ChatGPT/Codex or add runner.key for open-ended tasks (scroll/open/click/type work offline)"
                     self.model.isError = true
                     self.showQuietStatus()
                     return
                 }
 
-                let res = try await runner.run(TaskRequestDTO(goal: text, app: prevAppName))
+                let res = try await runner.runWithProgress(TaskRequestDTO(goal: text, app: prevAppName)) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.model.isRunningCommand else { return }
+                        self.model.statusLine = progress
+                    }
+                }
                 self.model.statusLine = res.summary
                 self.model.latencyBadge = "\(res.totalMS) ms · \(res.model)"
                 self.model.isError = !res.done

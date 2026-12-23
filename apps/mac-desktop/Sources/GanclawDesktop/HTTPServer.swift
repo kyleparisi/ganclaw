@@ -7,14 +7,14 @@ final class LoopbackHTTPServer: @unchecked Sendable {
     let port: UInt16
     private let token: String?
     private let controller: DesktopController
-    private let taskRunner: TaskRunner?
+    private let taskRunner: (any DesktopTaskExecuting)?
     private let queue = DispatchQueue(label: "dev.ganclaw.desktop.http", qos: .userInitiated)
     private var listener: NWListener?
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private let idleTimeoutSeconds: Double = 180.0
 
-    init(port: UInt16, token: String?, controller: DesktopController, taskRunner: TaskRunner? = nil) {
+    init(port: UInt16, token: String?, controller: DesktopController, taskRunner: (any DesktopTaskExecuting)? = nil) {
         self.port = port
         self.token = (token?.isEmpty == false) ? token : nil
         self.controller = controller

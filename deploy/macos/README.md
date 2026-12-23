@@ -141,11 +141,22 @@ token on all action/capture endpoints, blocks capture and typing when password
 managers or secure password fields (`AXSecureTextField`) are focused, and can
 be paused with one click from the menu bar.
 
-### Optional: Fast local `desktop_task` runner
+### Optional: Fast local `desktop_task` runner (ChatGPT Codex or API key)
 
 For low-latency multi-step GUI control (eliminating per-click server round-trips),
-`GanclawDesktop.app` can run an autonomous local observe-decide-act loop via the
-`desktop_task` MCP tool. It talks directly from the Mac to any OpenAI-compatible
+`GanclawDesktop.app` runs an autonomous local observe-decide-act loop via both
+the `⌥Space` floating bar and the `desktop_task` MCP tool.
+
+**Option A — Zero API key with your ChatGPT subscription (local Codex):**
+If `codex` is installed on the Mac (standalone CLI, Homebrew, or bundled inside
+`/Applications/ChatGPT.app`) and signed in with your ChatGPT account,
+`GanclawDesktop.app` automatically uses a warm local `codex app-server --stdio`
+process whenever no `runner.key` is present (or pass
+`GANCLAW_RUNNER_BACKEND=codex` to prefer it even if `runner.key` exists; set
+`GANCLAW_CODEX_MODEL` to pin a specific vision model).
+
+**Option B — API key or local Ollama/MLX endpoint:**
+`GanclawDesktop.app` also talks directly from the Mac to any OpenAI-compatible
 chat completions endpoint (HTTPS required for remote endpoints; plain HTTP is
 allowed only for loopback), defaulting to **Gemini 2.5 Flash-Lite**
 (`gemini-2.5-flash-lite` with reasoning disabled for minimum latency).
