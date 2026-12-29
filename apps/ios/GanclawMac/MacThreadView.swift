@@ -109,10 +109,11 @@ struct MacThreadView: View {
     // MARK: Messages
 
     private func messages(_ t: ThreadState) -> some View {
-        ScrollViewReader { proxy in
+        let unreadID = firstUnread(t)
+        return ScrollViewReader { proxy in
             GeometryReader { viewport in
                 ScrollView {
-                    VStack(spacing: 10) {
+                    LazyVStack(spacing: 10) {
                         if t.loading && t.messages.isEmpty {
                             ProgressView().padding(.top, 40)
                         }
@@ -123,24 +124,25 @@ struct MacThreadView: View {
                             Text("Say hello to \(Theme.displayName(agent)).").foregroundStyle(Theme.muted).padding(.top, 40)
                         }
                         ForEach(Array(t.messages.enumerated()), id: \.element.id) { i, m in
-                            if i == 0 || !Calendar.current.isDate(t.messages[i - 1].createdAt, equalTo: m.createdAt, toGranularity: .hour) {
-                                Text(dayLabel(m.createdAt)).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.muted).padding(.top, 6)
-                            }
-                            if m.id == firstUnread(t) {
-                                HStack {
-                                    Theme.blue.frame(height: 1)
-                                    Text("New messages").font(.system(size: 11, weight: .semibold)).fixedSize()
-                                    Theme.blue.frame(height: 1)
+                            VStack(spacing: 10) {
+                                if i == 0 || !Calendar.current.isDate(t.messages[i - 1].createdAt, equalTo: m.createdAt, toGranularity: .hour) {
+                                    Text(dayLabel(m.createdAt)).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.muted).padding(.top, 6)
                                 }
-                                .foregroundStyle(Theme.blue)
-                                .id("unread")
-                            }
-                            HoverReply(enabled: m.role != .system && m.status != .streaming, alignLeading: m.role == .user) {
-                                reply(to: m)
-                            } content: {
-                                MessageRow(message: m, streamed: t.streaming[m.id],
-                                           replyTo: m.replyTo.flatMap { store.state.quoted($0, in: agent) },
-                                           bubbleWidth: 560) { reply(to: m) }
+                                if m.id == unreadID {
+                                    HStack {
+                                        Theme.blue.frame(height: 1)
+                                        Text("New messages").font(.system(size: 11, weight: .semibold)).fixedSize()
+                                        Theme.blue.frame(height: 1)
+                                    }
+                                    .foregroundStyle(Theme.blue)
+                                }
+                                HoverReply(enabled: m.role != .system && m.status != .streaming, alignLeading: m.role == .user) {
+                                    reply(to: m)
+                                } content: {
+                                    MessageRow(message: m, streamed: t.streaming[m.id],
+                                               replyTo: m.replyTo.flatMap { store.state.quoted($0, in: agent) },
+                                               bubbleWidth: 560) { reply(to: m) }
+                                }
                             }
                             .id(m.id)
                         }
@@ -233,7 +235,7 @@ struct MacThreadView: View {
 
     private func scrollToEntry(_ proxy: ScrollViewProxy, _ t: ThreadState) {
         DispatchQueue.main.async {
-            if firstUnread(t) != nil { proxy.scrollTo("unread", anchor: .top) }
+            if let unread = firstUnread(t) { proxy.scrollTo(unread, anchor: .top) }
             else { proxy.scrollTo("bottom", anchor: .bottom) }
         }
     }
