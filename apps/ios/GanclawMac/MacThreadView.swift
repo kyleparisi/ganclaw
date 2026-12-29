@@ -2,16 +2,14 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// A conversation in the detail column. Same reading rules as iOS: the
-/// thread is marked read when its bottom is on screen while the window is
-/// active, or when the user starts typing or scrolls.
+/// A conversation in the detail column. The selected thread is marked read
+/// while the conversation window is active.
 struct MacThreadView: View {
     var agent: String
     @Environment(AppStore.self) private var store
     @Environment(\.controlActiveState) private var controlActiveState
     @State private var unreadBoundary: Int64?
     @State private var capturedBoundary = false
-    @State private var atBottom = false
     @State private var nearBottom = false
     @State private var recorder = VoiceRecorder()
     @State private var composerFocused = false
@@ -25,6 +23,13 @@ struct MacThreadView: View {
     var body: some View {
         let t = store.state.thread(agent)
         let summary = store.state.agent(agent)
+        let readRequest = MacReadRequest(
+            windowActive: controlActiveState == .key,
+            threadSelected: store.state.currentScreen == "thread:\(agent)",
+            messages: t.messages,
+            lastReadID: summary?.lastReadId ?? 0,
+            unreadCount: summary?.unreadCount ?? 0
+        )
         MacDropTarget(content: VStack(spacing: 0) {
             messages(t)
             if let rid = t.replyTo { replyBar(rid) }
@@ -72,12 +77,11 @@ struct MacThreadView: View {
             focusRequest += 1
             if !t.loaded { await store.loadThread(agent) }
         }
-        .task(id: "\(atBottom)-\(controlActiveState)-\(t.messages.last?.id ?? 0)-\(t.messages.last?.status.rawValue ?? "")") {
-            guard atBottom, controlActiveState == .key, let last = t.messages.last else { return }
+        .task(id: readRequest) {
+            guard let id = readRequest.targetID else { return }
             do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
-            await store.markRead(agent, through: last.id)
+            await store.markRead(agent, through: id)
         }
-        .onChange(of: composerFocused) { _, focused in if focused { markLatestRead(t) } }
     }
 
     // MARK: Toolbar
@@ -151,7 +155,6 @@ struct MacThreadView: View {
                             .background(GeometryReader { g in
                                 let f = g.frame(in: .named("mac-thread"))
                                 Color.clear
-                                    .preference(key: MacBottomVisible.self, value: f.minY >= 0 && f.maxY <= viewport.size.height)
                                     .preference(key: MacNearBottom.self, value: f.minY >= -48 && f.maxY <= viewport.size.height + 48)
                             })
                     }
@@ -162,7 +165,6 @@ struct MacThreadView: View {
                 }
                 .defaultScrollAnchor(.bottom)
                 .coordinateSpace(name: "mac-thread")
-                .onPreferenceChange(MacBottomVisible.self) { atBottom = $0 }
                 .onPreferenceChange(MacNearBottom.self) { nearBottom = $0 }
                 .onAppear { scrollToEntry(proxy, t) }
                 .onChange(of: t.loaded) { _, _ in scrollToEntry(proxy, t) }
@@ -210,11 +212,6 @@ struct MacThreadView: View {
     private func reply(to m: AppMessage) {
         store.send(.replyTo(agent, m.id))
         focusRequest += 1
-    }
-
-    private func markLatestRead(_ t: ThreadState) {
-        guard controlActiveState == .key, let last = t.messages.last else { return }
-        Task { await store.markRead(agent, through: last.id) }
     }
 
     private func firstUnread(_ t: ThreadState) -> Int64? {
@@ -424,11 +421,6 @@ private struct HoverReply<Content: View>: View {
             }
             .onHover { hovering = $0 }
     }
-}
-
-private struct MacBottomVisible: PreferenceKey {
-    static var defaultValue = false
-    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
 }
 
 private struct MacNearBottom: PreferenceKey {

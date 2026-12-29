@@ -507,7 +507,7 @@ final class AppStore {
     }
 
     /// Marks a thread read through `id`. Views call it when the user is
-    /// looking at the conversation (bottom visible, typing, scrolling); drive
+    /// looking at the conversation; drive
     /// mode calls it with `heard: true` for a reply it read aloud, since the
     /// thread isn't on screen then.
     func markRead(_ agent: String, through id: Int64, heard: Bool = false) async {
