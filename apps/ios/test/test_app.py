@@ -33,6 +33,7 @@ def test_pairing(app, fake):
     app.post("/pair", {"server": fake.url, "code": fake.code()})
     app.wait_screen("inbox")
     wait_for(lambda: app.state()["connection"] == "connected", timeout=15, what="websocket")
+    wait_for(lambda: app.state()["agents_loaded"], what="agents loaded")
     s = app.state()
     assert {a["name"] for a in s["agents"]} == {"builder", "infra", "mailbox", "research", "trader"}
 
